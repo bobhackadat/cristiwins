@@ -47,6 +47,7 @@ export function LiveDigits({
     isExhausted,
     isAuthenticated: !!auth.wsUrl,
     onAuthWSFailed: logout,
+    disableProposalForHotDigitBot: !editMode,
   });
   const hotDigitBot = useHotDigitBot({
     ws,

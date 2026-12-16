@@ -477,9 +477,24 @@ export function DigitsView({
       </Button>
 
       <section aria-label="Session performance" className="space-y-2">
-        <h3 className="text-[10px] font-bold tracking-[0.16em] text-muted-foreground">
-          SESSION PERFORMANCE
-        </h3>
+        <div className="flex items-center justify-between">
+          <h3 className="text-[10px] font-bold tracking-[0.16em] text-muted-foreground">
+            SESSION PERFORMANCE
+          </h3>
+          <Button
+            variant="outline"
+            size="sm"
+            className="h-7 px-2 text-[10px]"
+            disabled={
+              hotDigitBot.running ||
+              hotDigitBot.openLegs > 0 ||
+              hotDigitBot.stats.totalTrades === 0
+            }
+            onClick={hotDigitBot.resetStats}
+          >
+            <Localize i18n_default_text="Reset" />
+          </Button>
+        </div>
         <div className="grid grid-cols-4 gap-1.5">
           {[
             { label: localize('Total Trades'), value: String(hotDigitBot.stats.totalTrades), color: 'text-foreground' },

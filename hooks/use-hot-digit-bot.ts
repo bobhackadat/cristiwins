@@ -1,7 +1,8 @@
 'use client';
 
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { ActiveSymbol, DerivWS, ProposalResponse, BuyResponse, TicksHistoryResponse, Tick } from '@deriv/core';
+import { isDerivApiError } from '@deriv/core';
+import type { ActiveSymbol, DerivWS, BuyResponse, TicksHistoryResponse, Tick } from '@deriv/core';
 import { HotDigitTracker, digitFromPrice } from '@/lib/hot-digit-tracker';
 import type { HotDigitSnapshot } from '@/lib/hot-digit-tracker';
 import { pipSizeFromPip } from '@/lib/digit-stats';
@@ -10,6 +11,7 @@ const MIN_TOTAL_STAKE = 1.75;
 const DEFAULT_TOTAL_STAKE = 2;
 const LEG_COUNT = 5;
 const ROUND_COOLDOWN_MS = 1200;
+const RATE_LIMIT_BACKOFF_MS = 4000;
 
 interface SessionStats {
   totalTrades: number;
@@ -25,6 +27,7 @@ interface ContractOutcome {
 
 interface BasketState {
   symbol: string;
+  legStake: number;
   contracts: Map<number, { digit: number; cost: number }>;
   outcomes: Map<number, ContractOutcome>;
   subscriptions: Map<number, string>;
@@ -58,6 +61,14 @@ const emptySnapshot: HotDigitSnapshot = {
 
 function roundStake(value: number): number {
   return Math.round((value + Number.EPSILON) * 100) / 100;
+}
+
+function isRateLimitError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  return (
+    error.message.toLowerCase().includes('rate limit') ||
+    (isDerivApiError(error) && error.code.toLowerCase().includes('ratelimit'))
+  );
 }
 
 export function useHotDigitBot({
@@ -115,6 +126,11 @@ export function useHotDigitBot({
     setStatusMessage('ATM stopped.');
   }, []);
 
+  const resetStats = useCallback(() => {
+    setStats({ totalTrades: 0, wins: 0, losses: 0, netProfit: 0 });
+    setStatusMessage('');
+  }, []);
+
   const start = useCallback(() => {
     if (!isAuthenticated) {
       setError('Log in to enable real-money ATM trading.');
@@ -165,7 +181,11 @@ export function useHotDigitBot({
     if (!basket || basket.buying || basket.contracts.size === 0) return;
     if (basket.outcomes.size !== basket.contracts.size) return;
 
-    const netProfit = roundStake(basket.totalPayout - basket.totalCost);
+    const actualTotalCost =
+      basket.contracts.size === LEG_COUNT
+        ? roundStake(basket.legStake * LEG_COUNT)
+        : roundStake(basket.totalCost);
+    const netProfit = roundStake(basket.totalPayout - actualTotalCost);
     setStatusMessage(`Settled: ${netProfit > 0 ? '+' : ''}$${netProfit.toFixed(2)}`);
     setStats((current) => ({
       totalTrades: current.totalTrades + 1,
@@ -218,6 +238,7 @@ export function useHotDigitBot({
       const symbol = activeSymbolRef.current;
       const basket: BasketState = {
         symbol,
+        legStake,
         contracts: new Map(),
         outcomes: new Map(),
         subscriptions: new Map(),
@@ -231,34 +252,39 @@ export function useHotDigitBot({
       lastRoundStartRef.current = Date.now();
       setError(null);
       setOpenLegs(LEG_COUNT);
-      setStatusMessage(`Requesting 5 DIGITMATCH proposals for [${digits.join(', ')}]...`);
+      setStatusMessage(`Buying 5 DIGITMATCH contracts for [${digits.join(', ')}]...`);
 
-      void Promise.all(
+      const buyLeg = async (digit: number): Promise<BuyResponse> => {
+        while (true) {
+          try {
+            return await ws.send<BuyResponse>({
+              buy: 1,
+              price: legStake,
+              parameters: {
+                amount: legStake,
+                basis: 'stake',
+                contract_type: 'DIGITMATCH',
+                currency: 'USD',
+                duration: 1,
+                duration_unit: 't',
+                symbol,
+                barrier: String(digit),
+              },
+            });
+          } catch (buyError: unknown) {
+            if (!isRateLimitError(buyError)) throw buyError;
+            setStatusMessage('Deriv rate limit reached. Retrying in 4 seconds...');
+            await new Promise((resolve) => setTimeout(resolve, RATE_LIMIT_BACKOFF_MS));
+          }
+        }
+      };
+
+      void Promise.allSettled(
         digits.map((digit) =>
-          ws.send<ProposalResponse>({
-            proposal: 1,
-            amount: legStake,
-            basis: 'stake',
-            contract_type: 'DIGITMATCH',
-            currency: 'USD',
-            duration: 1,
-            duration_unit: 't',
-            underlying_symbol: symbol,
-            barrier: String(digit),
-          })
+          buyLeg(digit)
         )
       )
-        .then(async (proposals) => {
-          if (basketRef.current !== basket) return;
-          setStatusMessage(`Buying 5 DIGITMATCH contracts for [${digits.join(', ')}]...`);
-          const purchases = await Promise.allSettled(
-            proposals.map((proposal) =>
-              ws.send<BuyResponse>({
-                buy: proposal.proposal.id,
-                price: String(proposal.proposal.ask_price),
-              })
-            )
-          );
+        .then(async (purchases) => {
           if (basketRef.current !== basket) return;
 
           basket.buying = false;
@@ -350,20 +376,20 @@ export function useHotDigitBot({
           );
           finalizeBasketRef.current();
         })
-        .catch((proposalError: unknown) => {
+        .catch((purchaseError: unknown) => {
           if (basketRef.current !== basket) return;
           basketRef.current = null;
           setOpenLegs(0);
           runningRef.current = false;
           setRunning(false);
-          const message = proposalError instanceof Error
-            ? proposalError.message
-            : 'Unable to prepare the 5-leg basket.';
-          setStatusMessage(`Proposal failed: ${message}`);
+          const message = purchaseError instanceof Error
+            ? purchaseError.message
+            : 'Unable to purchase the 5-leg basket.';
+          setStatusMessage(`Basket purchase failed: ${message}`);
           setError(
-            proposalError instanceof Error
-              ? `Unable to prepare the 5-leg basket: ${proposalError.message}`
-              : 'Unable to prepare the 5-leg basket.'
+            purchaseError instanceof Error
+              ? `Unable to purchase the 5-leg basket: ${purchaseError.message}`
+              : 'Unable to purchase the 5-leg basket.'
           );
         });
     },
@@ -613,6 +639,7 @@ export function useHotDigitBot({
     actualTotalCost,
     start,
     stop,
+    resetStats,
     ingestTick,
   };
 }

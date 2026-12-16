@@ -59,9 +59,18 @@ interface UseDigitsTradingReturn {
   clearSellError: () => void;
 }
 
-export type UseDigitsTradingParams = Pick<UseBaseTradingParams, 'ws' | 'isConnected' | 'isExhausted' | 'isAuthenticated' | 'onAuthWSFailed'>;
+export type UseDigitsTradingParams = Pick<UseBaseTradingParams, 'ws' | 'isConnected' | 'isExhausted' | 'isAuthenticated' | 'onAuthWSFailed'> & {
+  disableProposalForHotDigitBot?: boolean;
+};
 
-export function useDigitsTrading({ ws, isConnected, isExhausted, isAuthenticated, onAuthWSFailed }: UseDigitsTradingParams): UseDigitsTradingReturn {
+export function useDigitsTrading({
+  ws,
+  isConnected,
+  isExhausted,
+  isAuthenticated,
+  onAuthWSFailed,
+  disableProposalForHotDigitBot = false,
+}: UseDigitsTradingParams): UseDigitsTradingReturn {
   const {
     ws: tradingWs,
     isConnected: tradingIsConnected,
@@ -134,7 +143,15 @@ export function useDigitsTrading({ ws, isConnected, isExhausted, isAuthenticated
   // the consumed proposal ID. When isBuying flips back to false, the memo returns
   // real params and useProposal re-subscribes to get a fresh proposal.
   const proposalParams: ProposalParams | null = useMemo(() => {
-    if (isBuying || !activeSymbol) return null;
+    if (
+      isBuying ||
+      !activeSymbol ||
+      (disableProposalForHotDigitBot &&
+        tradeType === 'matches-differs' &&
+        contractMode === 'DIGITMATCH')
+    ) {
+      return null;
+    }
     const stakeNum = parseFloat(stake);
     if (!stakeNum || stakeNum <= 0) return null;
 
@@ -150,7 +167,16 @@ export function useDigitsTrading({ ws, isConnected, isExhausted, isAuthenticated
       currency: 'USD',
       ...(needsBarrier ? { barrier: selectedDigit } : {}),
     };
-  }, [activeSymbol, contractMode, stake, duration, selectedDigit, isBuying]);
+  }, [
+    activeSymbol,
+    contractMode,
+    stake,
+    duration,
+    selectedDigit,
+    isBuying,
+    disableProposalForHotDigitBot,
+    tradeType,
+  ]);
 
   const { proposal } = useProposal(tradingWs, tradingIsConnected, proposalParams);
 
