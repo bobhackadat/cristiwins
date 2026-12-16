@@ -490,9 +490,9 @@ export function useHotDigitBot({
       const profit = Number(contract.profit ?? 0);
       const expectedPayout =
         basket.contracts.get(contract.contract_id)?.expectedPayout ?? 0;
-      const payout = Number(
-        contract.payout ?? (contract.status === 'won' || profit > 0 ? expectedPayout : 0)
-      );
+      const isLoss = contract.status === 'lost' || profit < 0;
+      const isWin = !isLoss && (contract.status === 'won' || profit > 0);
+      const payout = isWin ? Number(contract.payout ?? expectedPayout) : 0;
       const finalPayout = Number.isFinite(payout) ? payout : 0;
       basket.totalPayout = roundStake(basket.totalPayout + finalPayout);
       setStatusMessage(
