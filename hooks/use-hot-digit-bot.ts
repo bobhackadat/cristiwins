@@ -207,10 +207,10 @@ export function useHotDigitBot({
       runningRef.current = false;
       setRunning(false);
       setError(nextProfit >= takeProfitAmount ? 'Take Profit reached; ATM stopped.' : 'Stop Loss reached; ATM stopped.');
-    } else if (basket.failures > 0) {
+    } else if (basket.contracts.size < LEG_COUNT) {
       runningRef.current = false;
       setRunning(false);
-      setError(`Only ${basket.contracts.size} of 5 basket legs were purchased. ATM stopped.`);
+      setError(`Only ${basket.contracts.size} of ${LEG_COUNT} basket legs were purchased. ATM stopped.`);
     }
   }, [stats.netProfit, ws]);
   finalizeBasketRef.current = finalizeBasket;
