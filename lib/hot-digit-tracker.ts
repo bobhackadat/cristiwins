@@ -1,9 +1,14 @@
 const DIGIT_COUNT = 10;
 const HISTORY_SIZE = 150;
 const MAX_GAP = 30;
-const EXPERT_COUNT = 5;
-const LEARNING_RATE = 0.08;
+const EXPERT_COUNT = 6;
+const LEARNING_RATE = 0.12;
 const PERSIST_EVERY = 25;
+const DIRICHLET_STRENGTH = 10;
+const DECAY_ULTRA = 0.92;
+const DECAY_FAST = 0.96;
+const DECAY_WAVE = 0.985;
+const DECAY_STRUCTURAL = 0.993;
 
 export interface DigitMastery {
   digit: number;
@@ -43,33 +48,41 @@ function digitFromPrice(price: number, pipSize: number): number {
 export class HotDigitTracker {
   private readonly ultra = new Float64Array(DIGIT_COUNT);
   private readonly fast = new Float64Array(DIGIT_COUNT);
-  private readonly base = new Float64Array(DIGIT_COUNT);
+  private readonly wave = new Float64Array(DIGIT_COUNT);
+  private readonly structural = new Float64Array(DIGIT_COUNT);
+  private ultraTotal = 0;
+  private fastTotal = 0;
+  private waveTotal = 0;
+  private structuralTotal = 0;
   private readonly rollingCounts = new Uint16Array(DIGIT_COUNT);
   private readonly ring = new Uint8Array(HISTORY_SIZE);
   private readonly gaps = new Uint8Array(DIGIT_COUNT);
   private readonly hazardTrials = new Float64Array(MAX_GAP + 1);
   private readonly hazardHits = new Float64Array(MAX_GAP + 1);
-  private readonly unigram = new Float64Array(DIGIT_COUNT * DIGIT_COUNT);
-  private readonly bigram = new Float64Array(DIGIT_COUNT * DIGIT_COUNT * DIGIT_COUNT);
-  private readonly trigram = new Float64Array(
-    DIGIT_COUNT * DIGIT_COUNT * DIGIT_COUNT * DIGIT_COUNT
-  );
+  private readonly transitions0 = new Float64Array(DIGIT_COUNT);
+  private readonly transitions1 = new Float64Array(DIGIT_COUNT * DIGIT_COUNT);
+  private readonly transitions2 = new Float64Array(DIGIT_COUNT ** 3);
+  private readonly transitions3 = new Float64Array(DIGIT_COUNT ** 4);
+  private readonly transitions4 = new Float64Array(DIGIT_COUNT ** 5);
   private readonly parity = new Float64Array(2);
   private readonly halfBoard = new Float64Array(2);
   private readonly expertWeights = new Float64Array(EXPERT_COUNT);
   private readonly expertPredictions = new Float64Array(EXPERT_COUNT * DIGIT_COUNT);
   private readonly expertScratch = new Float64Array(DIGIT_COUNT);
   private readonly expertOutput = new Float64Array(DIGIT_COUNT);
+  private readonly distributionTotals = new Float64Array(5);
   private readonly storageKey: string;
   private previous = -1;
   private previousPrevious = -1;
   private previousPreviousPrevious = -1;
+  private previousFourth = -1;
+  private historyDepth = 0;
   private ringSize = 0;
   private ringHead = 0;
   private ticks = 0;
 
   constructor(symbol: string) {
-    this.storageKey = `hd_mastery_${symbol}`;
+    this.storageKey = `hd_mastery_v2_${symbol}`;
     this.expertWeights.fill(1 / EXPERT_COUNT);
     this.loadWeights();
     this.refreshExpertPredictions();
@@ -104,11 +117,17 @@ export class HotDigitTracker {
     this.ringHead = (this.ringHead + 1) % HISTORY_SIZE;
     this.rollingCounts[digit]++;
 
+    this.ultraTotal = this.ultraTotal * DECAY_ULTRA + 1;
+    this.fastTotal = this.fastTotal * DECAY_FAST + 1;
+    this.waveTotal = this.waveTotal * DECAY_WAVE + 1;
+    this.structuralTotal = this.structuralTotal * DECAY_STRUCTURAL + 1;
     for (let i = 0; i < DIGIT_COUNT; i++) {
       const isHit = i === digit;
-      this.ultra[i] = this.ultra[i] * 0.94 + (isHit ? 1 : 0);
-      this.fast[i] = this.fast[i] * 0.975 + (isHit ? 1 : 0);
-      this.base[i] = this.base[i] * 0.99 + (isHit ? 1 : 0);
+      this.ultra[i] = this.ultra[i] * DECAY_ULTRA + (isHit ? 1 : 0);
+      this.fast[i] = this.fast[i] * DECAY_FAST + (isHit ? 1 : 0);
+      this.wave[i] = this.wave[i] * DECAY_WAVE + (isHit ? 1 : 0);
+      this.structural[i] =
+        this.structural[i] * DECAY_STRUCTURAL + (isHit ? 1 : 0);
       const gap = Math.min(this.gaps[i], MAX_GAP);
       this.hazardTrials[gap]++;
       if (isHit) {
@@ -122,12 +141,13 @@ export class HotDigitTracker {
     this.parity[digit & 1] = this.parity[digit & 1] * 0.99 + 1;
     this.halfBoard[digit < 5 ? 0 : 1] = this.halfBoard[digit < 5 ? 0 : 1] * 0.99 + 1;
 
+    this.transitions0[digit]++;
     if (this.previous >= 0) {
-      this.unigram[this.previous * DIGIT_COUNT + digit]++;
+      this.transitions1[this.previous * DIGIT_COUNT + digit]++;
     }
     if (this.previousPrevious >= 0) {
       const context = this.previousPrevious * DIGIT_COUNT + this.previous;
-      this.bigram[context * DIGIT_COUNT + digit]++;
+      this.transitions2[context * DIGIT_COUNT + digit]++;
     }
     if (this.previousPreviousPrevious >= 0) {
       const context =
@@ -135,12 +155,24 @@ export class HotDigitTracker {
           DIGIT_COUNT +
           this.previous) *
         DIGIT_COUNT;
-      this.trigram[context + digit]++;
+      this.transitions3[context + digit]++;
+    }
+    if (this.previousFourth >= 0) {
+      const context =
+        (((this.previousFourth * DIGIT_COUNT + this.previousPreviousPrevious) *
+          DIGIT_COUNT +
+          this.previousPrevious) *
+          DIGIT_COUNT +
+          this.previous) *
+        DIGIT_COUNT;
+      this.transitions4[context + digit]++;
     }
 
+    this.previousFourth = this.previousPreviousPrevious;
     this.previousPreviousPrevious = this.previousPrevious;
     this.previousPrevious = this.previous;
     this.previous = digit;
+    this.historyDepth = Math.min(this.historyDepth + 1, 4);
     this.ticks++;
     this.refreshExpertPredictions();
     if (persist && this.ticks % PERSIST_EVERY === 0) this.persistWeights();
@@ -191,20 +223,29 @@ export class HotDigitTracker {
   private resetEvidence(): void {
     this.ultra.fill(0);
     this.fast.fill(0);
-    this.base.fill(0);
+    this.wave.fill(0);
+    this.structural.fill(0);
+    this.ultraTotal = 0;
+    this.fastTotal = 0;
+    this.waveTotal = 0;
+    this.structuralTotal = 0;
     this.rollingCounts.fill(0);
     this.ring.fill(0);
     this.gaps.fill(0);
     this.hazardTrials.fill(0);
     this.hazardHits.fill(0);
-    this.unigram.fill(0);
-    this.bigram.fill(0);
-    this.trigram.fill(0);
+    this.transitions0.fill(0);
+    this.transitions1.fill(0);
+    this.transitions2.fill(0);
+    this.transitions3.fill(0);
+    this.transitions4.fill(0);
     this.parity.fill(0);
     this.halfBoard.fill(0);
     this.previous = -1;
     this.previousPrevious = -1;
     this.previousPreviousPrevious = -1;
+    this.previousFourth = -1;
+    this.historyDepth = 0;
     this.ringSize = 0;
     this.ringHead = 0;
     this.ticks = 0;
@@ -228,30 +269,48 @@ export class HotDigitTracker {
   }
 
   private refreshExpertPredictions(): void {
-    let ultraTotal = 0;
-    let fastTotal = 0;
-    let baseTotal = 0;
+    this.distributionTotals[0] = 0;
+    this.distributionTotals[1] = 0;
+    this.distributionTotals[2] = 0;
+    this.distributionTotals[3] = 0;
+    this.distributionTotals[4] = 0;
+    let skewTotal = 0;
+    const expected = this.ringSize / DIGIT_COUNT;
     for (let digit = 0; digit < DIGIT_COUNT; digit++) {
-      ultraTotal += this.ultra[digit];
-      fastTotal += this.fast[digit];
-      baseTotal += this.base[digit];
+      const acceleration = this.fast[digit] / (this.fastTotal || 1) -
+        this.wave[digit] / (this.waveTotal || 1);
+      const stallPenalty =
+        this.gaps[digit] > 16 && acceleration < 0
+          ? Math.min(0.7, (this.gaps[digit] - 16) * 0.035)
+          : 0;
+      this.expertScratch[digit] = Math.max(
+        0.0001,
+        0.28 * this.ultra[digit] / (this.ultraTotal || 1) +
+          0.27 * this.fast[digit] / (this.fastTotal || 1) +
+          0.2 * this.wave[digit] / (this.waveTotal || 1) +
+          0.25 * this.structural[digit] / (this.structuralTotal || 1) +
+          0.8 * acceleration -
+          stallPenalty
+      );
+      this.distributionTotals[0] += this.expertScratch[digit];
     }
-    const decayPriorTotal = DIGIT_COUNT * 0.1;
     for (let digit = 0; digit < DIGIT_COUNT; digit++) {
-      this.expertScratch[digit] =
-        ultraTotal + fastTotal + baseTotal === 0
-          ? 1 / DIGIT_COUNT
-          : 0.3 * ((this.ultra[digit] + 0.1) / (ultraTotal + decayPriorTotal)) +
-            0.35 * ((this.fast[digit] + 0.1) / (fastTotal + decayPriorTotal)) +
-            0.35 * ((this.base[digit] + 0.1) / (baseTotal + decayPriorTotal));
+      this.expertScratch[digit] /= this.distributionTotals[0];
     }
     this.copyExpert(0);
 
     let hazardTotal = 0;
     for (let digit = 0; digit < DIGIT_COUNT; digit++) {
       const gap = Math.min(this.gaps[digit], MAX_GAP);
-      this.expertScratch[digit] =
-        (this.hazardHits[gap] + 1) / (this.hazardTrials[gap] + DIGIT_COUNT);
+      const hazard =
+        (this.hazardHits[gap] + 1) / (this.hazardTrials[gap] + 2);
+      let survival = 1;
+      for (let age = 0; age < gap; age++) {
+        const conditional =
+          (this.hazardHits[age] + 1) / (this.hazardTrials[age] + 2);
+        survival *= 1 - conditional;
+      }
+      this.expertScratch[digit] = Math.max(0.0001, survival * hazard);
       hazardTotal += this.expertScratch[digit];
     }
     for (let digit = 0; digit < DIGIT_COUNT; digit++) {
@@ -261,28 +320,31 @@ export class HotDigitTracker {
 
     this.buildMarkovPrediction();
 
-    let parityTotal = this.parity[0] + this.parity[1];
-    let halfTotal = this.halfBoard[0] + this.halfBoard[1];
-    if (parityTotal === 0) parityTotal = 2;
-    if (halfTotal === 0) halfTotal = 2;
+    const parityTotal = this.parity[0] + this.parity[1];
+    const halfTotal = this.halfBoard[0] + this.halfBoard[1];
     for (let digit = 0; digit < DIGIT_COUNT; digit++) {
-      const parityCount = this.parity[digit & 1] || 1;
-      const halfCount = this.halfBoard[digit < 5 ? 0 : 1] || 1;
       this.expertScratch[digit] =
-        (parityCount / parityTotal) * (halfCount / halfTotal) * 2;
+        ((this.parity[digit & 1] + 1) / (parityTotal + 2)) / 5;
     }
-    normalize(this.expertScratch, this.expertScratch);
     this.copyExpert(3);
 
-    let structuralTotal = 0;
     for (let digit = 0; digit < DIGIT_COUNT; digit++) {
-      this.expertScratch[digit] = this.rollingCounts[digit] + 1;
-      structuralTotal += this.expertScratch[digit];
-    }
-    for (let digit = 0; digit < DIGIT_COUNT; digit++) {
-      this.expertScratch[digit] /= structuralTotal;
+      this.expertScratch[digit] =
+        ((this.halfBoard[digit < 5 ? 0 : 1] + 1) / (halfTotal + 2)) / 5;
     }
     this.copyExpert(4);
+
+    for (let digit = 0; digit < DIGIT_COUNT; digit++) {
+      const residual =
+        (this.rollingCounts[digit] - expected) / Math.sqrt(expected + 1);
+      this.expertScratch[digit] = residual * residual;
+      skewTotal += this.expertScratch[digit];
+    }
+    for (let digit = 0; digit < DIGIT_COUNT; digit++) {
+      this.expertScratch[digit] =
+        (this.expertScratch[digit] + 0.1) / (skewTotal + 1);
+    }
+    this.copyExpert(5);
 
     this.combineExperts();
   }
@@ -295,50 +357,59 @@ export class HotDigitTracker {
   }
 
   private buildMarkovPrediction(): void {
-    let unigramTotal = 0;
-    let bigramTotal = 0;
-    let trigramTotal = 0;
-    const unigramOffset = Math.max(0, this.previous) * DIGIT_COUNT;
-    const bigramOffset =
-      Math.max(0, this.previousPrevious) * DIGIT_COUNT * DIGIT_COUNT +
-      Math.max(0, this.previous) * DIGIT_COUNT;
-    const trigramOffset =
+    const offset1 = Math.max(0, this.previous) * DIGIT_COUNT;
+    const offset2 =
+      (Math.max(0, this.previousPrevious) * DIGIT_COUNT +
+        Math.max(0, this.previous)) *
+      DIGIT_COUNT;
+    const offset3 =
       ((Math.max(0, this.previousPreviousPrevious) * DIGIT_COUNT +
         Math.max(0, this.previousPrevious)) *
         DIGIT_COUNT +
         Math.max(0, this.previous)) *
       DIGIT_COUNT;
-
+    const offset4 =
+      (((Math.max(0, this.previousFourth) * DIGIT_COUNT +
+        Math.max(0, this.previousPreviousPrevious)) *
+        DIGIT_COUNT +
+        Math.max(0, this.previousPrevious)) *
+        DIGIT_COUNT +
+        Math.max(0, this.previous)) *
+      DIGIT_COUNT;
+    this.distributionTotals.fill(0);
     for (let digit = 0; digit < DIGIT_COUNT; digit++) {
-      unigramTotal += this.unigram[unigramOffset + digit];
-      bigramTotal += this.bigram[bigramOffset + digit];
-      trigramTotal += this.trigram[trigramOffset + digit];
-    }
-
-    for (let digit = 0; digit < DIGIT_COUNT; digit++) {
+      this.distributionTotals[0] += this.transitions0[digit];
+      this.distributionTotals[1] += this.transitions1[offset1 + digit];
+      this.distributionTotals[2] += this.transitions2[offset2 + digit];
+      this.distributionTotals[3] += this.transitions3[offset3 + digit];
+      this.distributionTotals[4] += this.transitions4[offset4 + digit];
       this.expertScratch[digit] =
-        (this.trigram[trigramOffset + digit] + 1) / (trigramTotal + DIGIT_COUNT);
-      if (this.ticks > 3 && trigramTotal > 0) {
-        this.expertScratch[digit] =
-          0.6 * this.expertScratch[digit] +
-          0.3 *
-            ((this.bigram[bigramOffset + digit] + 1) /
-              (bigramTotal + DIGIT_COUNT)) +
-          0.1 *
-            ((this.unigram[unigramOffset + digit] + 1) /
-              (unigramTotal + DIGIT_COUNT));
-      } else {
-        this.expertScratch[digit] =
-          0.7 *
-            ((this.bigram[bigramOffset + digit] + 1) /
-              (bigramTotal + DIGIT_COUNT)) +
-          0.3 *
-            ((this.unigram[unigramOffset + digit] + 1) /
-              (unigramTotal + DIGIT_COUNT));
-      }
+        (this.transitions0[digit] + 1) / (this.ticks + DIGIT_COUNT);
     }
+
+    if (this.historyDepth >= 1)
+      this.backoffMarkov(this.transitions1, offset1, this.distributionTotals[1]);
+    if (this.historyDepth >= 2)
+      this.backoffMarkov(this.transitions2, offset2, this.distributionTotals[2]);
+    if (this.historyDepth >= 3)
+      this.backoffMarkov(this.transitions3, offset3, this.distributionTotals[3]);
+    if (this.historyDepth >= 4)
+      this.backoffMarkov(this.transitions4, offset4, this.distributionTotals[4]);
     normalize(this.expertScratch, this.expertScratch);
     this.copyExpert(2);
+  }
+
+  private backoffMarkov(
+    counts: Float64Array,
+    offset: number,
+    contextTotal: number
+  ): void {
+    for (let digit = 0; digit < DIGIT_COUNT; digit++) {
+      this.expertScratch[digit] =
+        (counts[offset + digit] +
+          DIRICHLET_STRENGTH * this.expertScratch[digit]) /
+        (contextTotal + DIRICHLET_STRENGTH);
+    }
   }
 
   private combineExperts(): void {

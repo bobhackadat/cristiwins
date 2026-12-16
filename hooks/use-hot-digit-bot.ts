@@ -10,8 +10,8 @@ import { pipSizeFromPip } from '@/lib/digit-stats';
 const MIN_TOTAL_STAKE = 1.75;
 const DEFAULT_TOTAL_STAKE = 2;
 const LEG_COUNT = 5;
-const BUY_STAGGER_MS = 65;
-const ROUND_COOLDOWN_MS = 2500;
+const BUY_STAGGER_MS = 120;
+const ROUND_COOLDOWN_MS = 3800;
 const RATE_LIMIT_BACKOFF_MS = 4000;
 
 interface SessionStats {
@@ -26,7 +26,6 @@ interface BasketState {
   legStake: number;
   contracts: Map<number, { digit: number; cost: number; expectedPayout: number }>;
   settledContractIds: Set<number>;
-  subscriptions: Map<number, string>;
   buying: boolean;
   totalCost: number;
   totalPayout: number;
@@ -97,6 +96,9 @@ export function useHotDigitBot({
   const runningRef = useRef(false);
   const lastTickRef = useRef<Tick | null>(null);
   const basketRef = useRef<BasketState | null>(null);
+  const contractStreamRef = useRef<{ ws: DerivWS; subscriptionId: string } | null>(null);
+  const contractStreamTokenRef = useRef(0);
+  const contractStreamReadyRef = useRef(false);
   const queuedTicksRef = useRef<Array<{ quote: number; epoch: number }>>([]);
   const historyBoundaryRef = useRef({ epoch: 0, quote: Number.NaN, skipped: false });
   const lastRoundStartRef = useRef(0);
@@ -108,6 +110,17 @@ export function useHotDigitBot({
   const publishSnapshotRef = useRef<() => void>(() => {});
   const finalizeBasketRef = useRef<() => void>(() => {});
 
+  const cleanupContractStream = useCallback(() => {
+    contractStreamTokenRef.current++;
+    contractStreamReadyRef.current = false;
+    const stream = contractStreamRef.current;
+    contractStreamRef.current = null;
+    if (!stream) return;
+    void stream.ws.send({ forget: stream.subscriptionId }).catch((forgetError: unknown) => {
+      console.warn('[useHotDigitBot] could not forget account contract stream', forgetError);
+    });
+  }, []);
+
   activeSymbolRef.current = activeSymbol?.underlying_symbol ?? '';
   pipSizeRef.current = activeSymbol ? pipSizeFromPip(activeSymbol.pip_size) : 2;
   stakeRef.current = totalStake;
@@ -118,8 +131,9 @@ export function useHotDigitBot({
   const stop = useCallback(() => {
     runningRef.current = false;
     setRunning(false);
+    if (!basketRef.current) cleanupContractStream();
     setStatusMessage('ATM stopped.');
-  }, []);
+  }, [cleanupContractStream]);
 
   const resetStats = useCallback(() => {
     setStats({ totalTrades: 0, wins: 0, losses: 0, netProfit: 0 });
@@ -151,6 +165,7 @@ export function useHotDigitBot({
       setError('The current 5-leg basket is still settling.');
       return;
     }
+    if (runningRef.current) return;
     setError(null);
     if (!historyReadyRef.current && snapshotRef.current.totalTicks < 5) {
       setStatusMessage(`Warming up (${snapshotRef.current.totalTicks}/5 ticks)...`);
@@ -158,9 +173,45 @@ export function useHotDigitBot({
     lastRoundStartRef.current = 0;
     runningRef.current = true;
     setRunning(true);
-    if (historyReadyRef.current || snapshotRef.current.totalTicks >= 5) {
-      executeBasketRef.current(snapshotRef.current.hotDigits);
-    }
+    contractStreamReadyRef.current = false;
+    const streamToken = ++contractStreamTokenRef.current;
+    void ws
+      .send<{ subscription?: { id?: string } }>({
+        proposal_open_contract: 1,
+        subscribe: 1,
+      })
+      .then((response) => {
+        const subscriptionId = response.subscription?.id;
+        if (streamToken !== contractStreamTokenRef.current || !runningRef.current) {
+          if (subscriptionId) {
+            void ws.send({ forget: subscriptionId }).catch((forgetError: unknown) => {
+              console.warn('[useHotDigitBot] could not forget stale account contract stream', forgetError);
+            });
+          }
+          return;
+        }
+        if (!subscriptionId) {
+          runningRef.current = false;
+          setRunning(false);
+          setError('Deriv did not return an account contract stream subscription.');
+          setStatusMessage('Unable to monitor purchased contracts; ATM stopped.');
+          return;
+        }
+        contractStreamRef.current = { ws, subscriptionId };
+        contractStreamReadyRef.current = true;
+        if (historyReadyRef.current || snapshotRef.current.totalTicks >= 5) {
+          executeBasketRef.current(snapshotRef.current.hotDigits);
+        }
+      })
+      .catch((streamError: unknown) => {
+        if (streamToken !== contractStreamTokenRef.current) return;
+        runningRef.current = false;
+        setRunning(false);
+        const message =
+          streamError instanceof Error ? streamError.message : 'Unable to open the account contract stream.';
+        setError(message);
+        setStatusMessage(`Unable to monitor contracts: ${message}`);
+      });
   }, [activeSymbol, isAuthenticated, isConnected, ws]);
 
   const publishSnapshot = useCallback(() => {
@@ -186,15 +237,6 @@ export function useHotDigitBot({
       netProfit: roundStake(current.netProfit + netProfit),
     }));
 
-    for (const [contractId, subscriptionId] of basket.subscriptions) {
-      void ws?.send({ forget: subscriptionId }).catch((forgetError: unknown) => {
-        console.warn('[useHotDigitBot] could not forget settled contract stream', {
-          contractId,
-          error: forgetError,
-        });
-      });
-    }
-
     basketRef.current = null;
     setOpenLegs(0);
     const nextProfit = roundStake(stats.netProfit + netProfit);
@@ -207,12 +249,16 @@ export function useHotDigitBot({
       runningRef.current = false;
       setRunning(false);
       setError(nextProfit >= takeProfitAmount ? 'Take Profit reached; ATM stopped.' : 'Stop Loss reached; ATM stopped.');
-    } else if (basket.contracts.size < LEG_COUNT) {
+      cleanupContractStream();
+    } else if (basket.contracts.size < LEG_COUNT || basket.failures > 0) {
       runningRef.current = false;
       setRunning(false);
       setError(`Only ${basket.contracts.size} of ${LEG_COUNT} basket legs were purchased. ATM stopped.`);
+      cleanupContractStream();
+    } else if (!runningRef.current) {
+      cleanupContractStream();
     }
-  }, [stats.netProfit, ws]);
+  }, [cleanupContractStream, stats.netProfit]);
   finalizeBasketRef.current = finalizeBasket;
 
   const executeBasket = useCallback(
@@ -222,6 +268,7 @@ export function useHotDigitBot({
       if (!Number.isFinite(stakeAmount) || stakeAmount < MIN_TOTAL_STAKE) {
         runningRef.current = false;
         setRunning(false);
+        cleanupContractStream();
         setError('Total stake must be at least $1.75.');
         return;
       }
@@ -233,7 +280,6 @@ export function useHotDigitBot({
         legStake,
         contracts: new Map(),
         settledContractIds: new Set(),
-        subscriptions: new Map(),
         buying: true,
         totalCost: 0,
         totalPayout: 0,
@@ -275,14 +321,23 @@ export function useHotDigitBot({
           if (index > 0) {
             await new Promise((resolve) => setTimeout(resolve, index * BUY_STAGGER_MS));
           }
-          return buyLeg(digit);
+          const buyResponse = await buyLeg(digit);
+          const contractId = buyResponse.buy.contract_id;
+          const buyPrice = Number(buyResponse.buy?.buy_price ?? legStake);
+          const expectedPayout = Number(buyResponse.buy?.payout ?? 0);
+          basket.contracts.set(contractId, {
+            digit,
+            cost: buyPrice,
+            expectedPayout,
+          });
+          basket.totalCost = roundStake(basket.totalCost + buyPrice);
+          return buyResponse;
         })
       )
-        .then(async (purchases) => {
+        .then((purchases) => {
           if (basketRef.current !== basket) return;
 
           basket.buying = false;
-          const purchased: Array<{ contractId: number; digit: number }> = [];
           for (let index = 0; index < purchases.length; index++) {
             const purchase = purchases[index];
             if (purchase.status === 'rejected') {
@@ -297,67 +352,15 @@ export function useHotDigitBot({
               });
               continue;
             }
-
-            const buyResponse = purchase.value;
-            const contractId = buyResponse.buy.contract_id;
-            const buyPrice = Number(buyResponse.buy?.buy_price ?? legStake);
-            const expectedPayout = Number(buyResponse.buy?.payout ?? 0);
-            basket.contracts.set(contractId, {
-              digit: digits[index],
-              cost: buyPrice,
-              expectedPayout,
-            });
-            basket.totalCost = roundStake(basket.totalCost + buyPrice);
-            purchased.push({ contractId, digit: digits[index] });
           }
           setOpenLegs(basket.contracts.size);
-
-          const watches = await Promise.allSettled(
-            purchased.map(async ({ contractId }) => {
-              const response = await ws.send<{
-                subscription?: { id?: string };
-              }>({
-                proposal_open_contract: 1,
-                contract_id: contractId,
-                subscribe: 1,
-              });
-              return { contractId, subscriptionId: response.subscription?.id };
-            })
-          );
-          for (let index = 0; index < watches.length; index++) {
-            const watch = watches[index];
-            const contractId = purchased[index].contractId;
-            if (watch.status === 'rejected') {
-              console.error('[useHotDigitBot] contract settlement stream failed', {
-                contractId,
-                error: watch.reason,
-              });
-              basket.failures++;
-              const message =
-                watch.reason instanceof Error ? watch.reason.message : String(watch.reason);
-              setError(message);
-              setStatusMessage(`Unable to monitor contract ${contractId}: ${message}`);
-              continue;
-            }
-            const subscriptionId = watch.value.subscriptionId;
-            if (subscriptionId) {
-              basket.subscriptions.set(contractId, subscriptionId);
-              if (basket.settledContractIds.has(contractId)) {
-                void ws.send({ forget: subscriptionId }).catch((forgetError: unknown) => {
-                  console.warn('[useHotDigitBot] could not forget settled contract stream', {
-                    contractId,
-                    error: forgetError,
-                  });
-                });
-              }
-            }
-          }
 
           if (basket.contracts.size === 0) {
             basketRef.current = null;
             setOpenLegs(0);
             runningRef.current = false;
             setRunning(false);
+            cleanupContractStream();
             setError(
               (current) => current ?? 'No basket legs were purchased. Check the account and contract limits.'
             );
@@ -376,22 +379,25 @@ export function useHotDigitBot({
         })
         .catch((purchaseError: unknown) => {
           if (basketRef.current !== basket) return;
-          basketRef.current = null;
-          setOpenLegs(0);
+          basket.buying = false;
+          basket.failures++;
           runningRef.current = false;
           setRunning(false);
           const message = purchaseError instanceof Error
             ? purchaseError.message
             : 'Unable to purchase the 5-leg basket.';
           setStatusMessage(`Basket purchase failed: ${message}`);
-          setError(
-            purchaseError instanceof Error
-              ? `Unable to purchase the 5-leg basket: ${purchaseError.message}`
-              : 'Unable to purchase the 5-leg basket.'
-          );
+          setError(`Unable to purchase the 5-leg basket: ${message}`);
+          if (basket.contracts.size === 0) {
+            basketRef.current = null;
+            setOpenLegs(0);
+            cleanupContractStream();
+          } else {
+            finalizeBasketRef.current();
+          }
         });
     },
-    [isConnected, ws]
+    [cleanupContractStream, isConnected, ws]
   );
   executeBasketRef.current = executeBasket;
 
@@ -443,6 +449,7 @@ export function useHotDigitBot({
       if (current.totalTicks < 5 && !historyReadyRef.current) {
         setStatusMessage(`Warming up (${current.totalTicks}/5 ticks)...`);
       } else if (
+        contractStreamReadyRef.current &&
         !basketRef.current &&
         Date.now() - lastRoundStartRef.current >= ROUND_COOLDOWN_MS
       ) {
@@ -481,10 +488,11 @@ export function useHotDigitBot({
 
       basket.settledContractIds.add(contract.contract_id);
       const profit = Number(contract.profit ?? 0);
-      const won = contract.status === 'won' || profit > 0;
       const expectedPayout =
         basket.contracts.get(contract.contract_id)?.expectedPayout ?? 0;
-      const payout = won ? Number(contract.payout || expectedPayout) : 0;
+      const payout = Number(
+        contract.payout ?? (contract.status === 'won' || profit > 0 ? expectedPayout : 0)
+      );
       const finalPayout = Number.isFinite(payout) ? payout : 0;
       basket.totalPayout = roundStake(basket.totalPayout + finalPayout);
       setStatusMessage(
@@ -499,6 +507,7 @@ export function useHotDigitBot({
   useEffect(() => {
     const symbol = activeSymbol?.underlying_symbol;
     if (!ws || !isConnected || !symbol) {
+      cleanupContractStream();
       historyLoadedRef.current = false;
       historyReadyRef.current = false;
       trackerSymbolRef.current = '';
@@ -601,12 +610,13 @@ export function useHotDigitBot({
         runningRef.current = false;
         setRunning(false);
       }
+      cleanupContractStream();
       historyLoadedRef.current = false;
       historyReadyRef.current = false;
       setHistoryReady(false);
       lastTickRef.current = null;
     };
-  }, [activeSymbol?.underlying_symbol, activeSymbol?.pip_size, isConnected, ws]);
+  }, [activeSymbol?.underlying_symbol, activeSymbol?.pip_size, cleanupContractStream, isConnected, ws]);
 
   const status =
     !isConnected
