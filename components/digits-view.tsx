@@ -625,7 +625,9 @@ export function DigitsView({
                           selectedDigit={selectedDigit}
                           onDigitSelect={setSelectedDigit}
                           hotDigitSnapshot={
-                            showHotDigitBot ? hotDigitBot.snapshot : undefined
+                            showHotDigitBot && hotDigitBot.historyReady
+                              ? hotDigitBot.snapshot
+                              : undefined
                           }
                         />
                       </div>
@@ -699,7 +701,9 @@ export function DigitsView({
                       selectedDigit={selectedDigit}
                       onDigitSelect={setSelectedDigit}
                       hotDigitSnapshot={
-                        showHotDigitBot ? hotDigitBot.snapshot : undefined
+                        showHotDigitBot && hotDigitBot.historyReady
+                          ? hotDigitBot.snapshot
+                          : undefined
                       }
                     />
                   )}

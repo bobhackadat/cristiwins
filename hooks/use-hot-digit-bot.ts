@@ -388,7 +388,7 @@ export function useHotDigitBot({
             const current = snapshotRef.current;
             // A balanced ten-digit window can put the top five at exactly 50%.
             const reachesMinimumShare =
-              ticksSinceStartRef.current > 4 && current.topFiveShare >= 50;
+              ticksSinceStartRef.current > 5 && current.topFiveShare >= 50;
             if (
               !basketRef.current &&
               Date.now() - lastRoundStartRef.current >= ROUND_COOLDOWN_MS &&
