@@ -267,7 +267,7 @@ export function useHotDigitBot({
                 currency: 'USD',
                 duration: 1,
                 duration_unit: 't',
-                symbol,
+                underlying_symbol: symbol,
                 barrier: String(digit),
               },
             });
