@@ -1,7 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { ActiveSymbol, DerivWS, ProposalResponse, BuyResponse, TicksHistoryResponse } from '@deriv/core';
+import type { ActiveSymbol, DerivWS, ProposalResponse, BuyResponse, TicksHistoryResponse, Tick } from '@deriv/core';
 import { HotDigitTracker, digitFromPrice } from '@/lib/hot-digit-tracker';
 import type { HotDigitSnapshot } from '@/lib/hot-digit-tracker';
 import { pipSizeFromPip } from '@/lib/digit-stats';
@@ -73,6 +73,7 @@ export function useHotDigitBot({
   const [takeProfit, setTakeProfit] = useState('10');
   const [stopLoss, setStopLoss] = useState('10');
   const [error, setError] = useState<string | null>(null);
+  const [statusMessage, setStatusMessage] = useState('');
   const [stats, setStats] = useState<SessionStats>({
     totalTrades: 0,
     wins: 0,
@@ -88,10 +89,10 @@ export function useHotDigitBot({
   const historyLoadedRef = useRef(false);
   const historyReadyRef = useRef(false);
   const runningRef = useRef(false);
+  const lastTickRef = useRef<Tick | null>(null);
   const basketRef = useRef<BasketState | null>(null);
-  const queuedTicksRef = useRef<Array<{ quote: number; epoch: number; id?: string }>>([]);
+  const queuedTicksRef = useRef<Array<{ quote: number; epoch: number }>>([]);
   const historyBoundaryRef = useRef({ epoch: 0, quote: Number.NaN, skipped: false });
-  const lastTickIdRef = useRef('');
   const lastRoundStartRef = useRef(0);
   const stakeRef = useRef(totalStake);
   const takeProfitRef = useRef(takeProfit);
@@ -111,6 +112,7 @@ export function useHotDigitBot({
   const stop = useCallback(() => {
     runningRef.current = false;
     setRunning(false);
+    setStatusMessage('ATM stopped.');
   }, []);
 
   const start = useCallback(() => {
@@ -118,8 +120,8 @@ export function useHotDigitBot({
       setError('Log in to enable real-money ATM trading.');
       return;
     }
-    if (!ws || !isConnected || !activeSymbol || !historyReadyRef.current) {
-      setError('Waiting for the symbol history and live connection.');
+    if (!ws || !isConnected || !activeSymbol) {
+      setError('Waiting for the Deriv connection and active symbol.');
       return;
     }
     const stake = Number(stakeRef.current);
@@ -139,9 +141,15 @@ export function useHotDigitBot({
       return;
     }
     setError(null);
+    if (!historyReadyRef.current && snapshotRef.current.totalTicks < 5) {
+      setStatusMessage(`Warming up (${snapshotRef.current.totalTicks}/5 ticks)...`);
+    }
     lastRoundStartRef.current = 0;
     runningRef.current = true;
     setRunning(true);
+    if (historyReadyRef.current || snapshotRef.current.totalTicks >= 5) {
+      executeBasketRef.current(snapshotRef.current.hotDigits);
+    }
   }, [activeSymbol, isAuthenticated, isConnected, ws]);
 
   const publishSnapshot = useCallback(() => {
@@ -158,6 +166,7 @@ export function useHotDigitBot({
     if (basket.outcomes.size !== basket.contracts.size) return;
 
     const netProfit = roundStake(basket.totalPayout - basket.totalCost);
+    setStatusMessage(`Settled: ${netProfit > 0 ? '+' : ''}$${netProfit.toFixed(2)}`);
     setStats((current) => ({
       totalTrades: current.totalTrades + 1,
       wins: current.wins + (basket.anyWin ? 1 : 0),
@@ -222,6 +231,7 @@ export function useHotDigitBot({
       lastRoundStartRef.current = Date.now();
       setError(null);
       setOpenLegs(LEG_COUNT);
+      setStatusMessage(`Requesting 5 DIGITMATCH proposals for [${digits.join(', ')}]...`);
 
       void Promise.all(
         digits.map((digit) =>
@@ -240,6 +250,7 @@ export function useHotDigitBot({
       )
         .then(async (proposals) => {
           if (basketRef.current !== basket) return;
+          setStatusMessage(`Buying 5 DIGITMATCH contracts for [${digits.join(', ')}]...`);
           const purchases = await Promise.allSettled(
             proposals.map((proposal) =>
               ws.send<BuyResponse>({
@@ -256,6 +267,10 @@ export function useHotDigitBot({
             const purchase = purchases[index];
             if (purchase.status === 'rejected') {
               basket.failures++;
+              const message =
+                purchase.reason instanceof Error ? purchase.reason.message : String(purchase.reason);
+              setError(message);
+              setStatusMessage(`Buy failed for digit ${digits[index]}: ${message}`);
               console.error('[useHotDigitBot] basket leg purchase failed', {
                 digit: digits[index],
                 error: purchase.reason,
@@ -294,6 +309,10 @@ export function useHotDigitBot({
                 error: watch.reason,
               });
               basket.failures++;
+              const message =
+                watch.reason instanceof Error ? watch.reason.message : String(watch.reason);
+              setError(message);
+              setStatusMessage(`Unable to monitor contract ${contractId}: ${message}`);
               continue;
             }
             const subscriptionId = watch.value.subscriptionId;
@@ -315,12 +334,20 @@ export function useHotDigitBot({
             setOpenLegs(0);
             runningRef.current = false;
             setRunning(false);
-            setError('No basket legs were purchased. Check the account and contract limits.');
+            setError(
+              (current) => current ?? 'No basket legs were purchased. Check the account and contract limits.'
+            );
+            setStatusMessage('No basket legs were purchased. Check the account and contract limits.');
             return;
           }
           if (basket.failures > 0) {
-            setError('A basket leg failed; ATM will stop after the purchased legs settle.');
+            setError(
+              (current) => current ?? 'A basket leg failed; ATM will stop after the purchased legs settle.'
+            );
           }
+          setStatusMessage(
+            `Waiting for ${basket.contracts.size} purchased contract${basket.contracts.size === 1 ? '' : 's'} to settle...`
+          );
           finalizeBasketRef.current();
         })
         .catch((proposalError: unknown) => {
@@ -329,6 +356,10 @@ export function useHotDigitBot({
           setOpenLegs(0);
           runningRef.current = false;
           setRunning(false);
+          const message = proposalError instanceof Error
+            ? proposalError.message
+            : 'Unable to prepare the 5-leg basket.';
+          setStatusMessage(`Proposal failed: ${message}`);
           setError(
             proposalError instanceof Error
               ? `Unable to prepare the 5-leg basket: ${proposalError.message}`
@@ -340,59 +371,66 @@ export function useHotDigitBot({
   );
   executeBasketRef.current = executeBasket;
 
+  const ingestTick = useCallback((tick: Tick | null) => {
+    if (
+      !tick ||
+      tick === lastTickRef.current ||
+      typeof tick.quote !== 'number' ||
+      typeof tick.epoch !== 'number' ||
+      tick.symbol !== activeSymbolRef.current
+    ) {
+      return;
+    }
+    if (trackerSymbolRef.current && trackerSymbolRef.current !== tick.symbol) return;
+    lastTickRef.current = tick;
+
+    if (!trackerRef.current) {
+      trackerRef.current = new HotDigitTracker(tick.symbol);
+      trackerSymbolRef.current = tick.symbol;
+    }
+
+    if (!historyLoadedRef.current) {
+      const queue = queuedTicksRef.current;
+      if (queue.length === 300) queue.shift();
+      queue.push({ quote: tick.quote, epoch: tick.epoch });
+    } else {
+      const boundary = historyBoundaryRef.current;
+      if (tick.epoch < boundary.epoch) return;
+      if (
+        !boundary.skipped &&
+        tick.epoch === boundary.epoch &&
+        tick.quote === boundary.quote
+      ) {
+        boundary.skipped = true;
+        return;
+      }
+    }
+
+    trackerRef.current?.ingestPrice(tick.quote, pipSizeRef.current);
+    publishSnapshotRef.current();
+
+    const current = snapshotRef.current;
+    if (!historyReadyRef.current && current.totalTicks >= 150) {
+      historyReadyRef.current = true;
+      setHistoryReady(true);
+    }
+
+    if (runningRef.current) {
+      if (current.totalTicks < 5 && !historyReadyRef.current) {
+        setStatusMessage(`Warming up (${current.totalTicks}/5 ticks)...`);
+      } else if (
+        !basketRef.current &&
+        Date.now() - lastRoundStartRef.current >= ROUND_COOLDOWN_MS
+      ) {
+        executeBasketRef.current(current.hotDigits);
+      }
+    }
+  }, []);
+
   useEffect(() => {
     if (!ws || !isConnected) return;
 
     const unsubscribe = ws.onMessage((data) => {
-      const tick = data.tick as
-        | { quote?: number; epoch?: number; id?: string; symbol?: string }
-        | undefined;
-      if (
-        tick &&
-        typeof tick.quote === 'number' &&
-        typeof tick.epoch === 'number' &&
-        tick.symbol === activeSymbolRef.current
-      ) {
-        if (trackerSymbolRef.current && trackerSymbolRef.current !== tick.symbol) return;
-        if (!historyLoadedRef.current) {
-          const queue = queuedTicksRef.current;
-          if (queue.length < 300) {
-            queue.push({ quote: tick.quote, epoch: tick.epoch, id: tick.id });
-          }
-        } else {
-          const boundary = historyBoundaryRef.current;
-          if (tick.epoch < boundary.epoch) return;
-          if (
-            !boundary.skipped &&
-            tick.epoch === boundary.epoch &&
-            tick.quote === boundary.quote
-          ) {
-            boundary.skipped = true;
-            return;
-          }
-          if (tick.id && tick.id === lastTickIdRef.current) return;
-          lastTickIdRef.current = tick.id ?? '';
-          trackerRef.current?.ingestPrice(tick.quote, pipSizeRef.current);
-          publishSnapshotRef.current();
-
-          if (!historyReadyRef.current && snapshotRef.current.totalTicks >= 150) {
-            historyReadyRef.current = true;
-            setHistoryReady(true);
-          }
-
-          if (runningRef.current) {
-            const current = snapshotRef.current;
-            if (
-              !basketRef.current &&
-              Date.now() - lastRoundStartRef.current >= ROUND_COOLDOWN_MS &&
-              (historyReadyRef.current || current.totalTicks >= 10)
-            ) {
-              executeBasketRef.current(current.hotDigits);
-            }
-          }
-        }
-      }
-
       if (data.msg_type !== 'proposal_open_contract') return;
       const contract = data.proposal_open_contract as
         | {
@@ -423,6 +461,7 @@ export function useHotDigitBot({
       basket.outcomes.set(contract.contract_id, { won, payout: Number.isFinite(payout) ? payout : 0 });
       basket.totalPayout = roundStake(basket.totalPayout + (Number.isFinite(payout) ? payout : 0));
       basket.anyWin ||= won;
+      setStatusMessage(`Settling contracts (${basket.outcomes.size}/${basket.contracts.size})...`);
       finalizeBasketRef.current();
     });
 
@@ -435,14 +474,21 @@ export function useHotDigitBot({
       historyLoadedRef.current = false;
       historyReadyRef.current = false;
       trackerSymbolRef.current = '';
+      lastTickRef.current = null;
       runningRef.current = false;
       setRunning(false);
       setHistoryReady(false);
+      setSnapshot(emptySnapshot);
       return;
     }
 
     let cancelled = false;
-    const tracker = new HotDigitTracker(symbol);
+    const pendingTracker = trackerRef.current;
+    const tracker =
+      pendingTracker && trackerSymbolRef.current === symbol && !historyLoadedRef.current
+        ? pendingTracker
+        : new HotDigitTracker(symbol);
+    const hasPendingTracker = tracker === pendingTracker;
     trackerRef.current = tracker;
     trackerSymbolRef.current = symbol;
     const symbolPipSize = pipSizeFromPip(activeSymbol.pip_size);
@@ -452,9 +498,9 @@ export function useHotDigitBot({
     setHistoryReady(false);
     setSnapshot(tracker.snapshot());
     setError(null);
-    queuedTicksRef.current = [];
+    if (!hasPendingTracker) queuedTicksRef.current = [];
     historyBoundaryRef.current = { epoch: 0, quote: Number.NaN, skipped: false };
-    lastTickIdRef.current = '';
+    lastTickRef.current = null;
     runningRef.current = false;
     setRunning(false);
 
@@ -496,7 +542,6 @@ export function useHotDigitBot({
             continue;
           }
           tracker.ingestPrice(tick.quote, symbolPipSize);
-          lastTickIdRef.current = tick.id ?? '';
         }
         queuedTicksRef.current = [];
         historyLoadedRef.current = true;
@@ -504,14 +549,22 @@ export function useHotDigitBot({
         const isReady = tracker.snapshot().totalTicks >= 150;
         historyReadyRef.current = isReady;
         setHistoryReady(isReady);
+        if (!runningRef.current) {
+          setStatusMessage(
+            isReady
+              ? 'Ready to start ATM.'
+              : `Warming up (${tracker.snapshot().totalTicks}/5 live ticks)...`
+          );
+        }
       })
       .catch((historyError: unknown) => {
         if (cancelled) return;
-        setError(
-          historyError instanceof Error
-            ? `Unable to load digit history: ${historyError.message}`
-            : 'Unable to load digit history.'
-        );
+        const message =
+          historyError instanceof Error ? historyError.message : 'Unable to load digit history.';
+        setError(`History backfill failed: ${message}`);
+        if (!runningRef.current) {
+          setStatusMessage(`History unavailable; using live ticks. ${message}`);
+        }
       });
 
     return () => {
@@ -523,9 +576,20 @@ export function useHotDigitBot({
       historyLoadedRef.current = false;
       historyReadyRef.current = false;
       setHistoryReady(false);
+      lastTickRef.current = null;
     };
   }, [activeSymbol?.underlying_symbol, activeSymbol?.pip_size, isConnected, ws]);
 
+  const status =
+    !isConnected
+      ? 'Waiting for Deriv connection...'
+      : !activeSymbol
+        ? 'Waiting for an active trading symbol...'
+        : running && snapshot.totalTicks < 5 && !historyReady
+          ? `Warming up (${snapshot.totalTicks}/5 ticks)...`
+          : statusMessage || (!historyReady && snapshot.totalTicks < 5
+            ? `Warming up (${snapshot.totalTicks}/5 ticks)...`
+            : 'Ready to start ATM.');
   const minimumStake = MIN_TOTAL_STAKE;
   const legStake = roundStake((Number(totalStake) || DEFAULT_TOTAL_STAKE) / LEG_COUNT);
   const actualTotalCost = roundStake(legStake * LEG_COUNT);
@@ -534,6 +598,7 @@ export function useHotDigitBot({
     snapshot,
     historyReady,
     running,
+    status,
     totalStake,
     setTotalStake,
     takeProfit,
@@ -548,6 +613,7 @@ export function useHotDigitBot({
     actualTotalCost,
     start,
     stop,
+    ingestTick,
   };
 }
 

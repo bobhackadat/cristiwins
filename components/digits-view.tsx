@@ -208,6 +208,10 @@ export function DigitsView({
   const [showLoginPrompt, setShowLoginPrompt] = useState(false);
 
   useEffect(() => {
+    hotDigitBot.ingestTick(currentTick);
+  }, [currentTick, hotDigitBot.ingestTick]);
+
+  useEffect(() => {
     if (!showHotDigitBot && hotDigitBot.running) hotDigitBot.stop();
   }, [showHotDigitBot, hotDigitBot.running, hotDigitBot.stop]);
 
@@ -450,11 +454,9 @@ export function DigitsView({
         </span>
       </div>
 
-      {!hotDigitBot.historyReady && (
-        <p className="text-xs text-muted-foreground">
-          <Localize i18n_default_text="Loading 150-tick history…" />
-        </p>
-      )}
+      <p role="status" aria-live="polite" className="text-xs text-muted-foreground">
+        {hotDigitBot.status}
+      </p>
       {hotDigitBot.openLegs > 0 && (
         <p className="text-xs text-muted-foreground">
           {localize('Settling {{count}} basket legs…', { count: hotDigitBot.openLegs })}
@@ -468,9 +470,7 @@ export function DigitsView({
 
       <Button
         className="h-12 w-full bg-primary text-base font-bold text-primary-foreground shadow-md shadow-primary/20 hover:bg-primary/90"
-        disabled={
-          !hotDigitBot.running && (!isConnected || !hotDigitBot.historyReady)
-        }
+        disabled={!hotDigitBot.running && !isConnected}
         onClick={handleAtmToggle}
       >
         {hotDigitBot.running ? localize('Stop ATM') : localize('ATM')}
@@ -626,7 +626,8 @@ export function DigitsView({
                           selectedDigit={selectedDigit}
                           onDigitSelect={setSelectedDigit}
                           hotDigitSnapshot={
-                            showHotDigitBot && hotDigitBot.historyReady
+                            showHotDigitBot &&
+                            (hotDigitBot.historyReady || hotDigitBot.snapshot.totalTicks > 0)
                               ? hotDigitBot.snapshot
                               : undefined
                           }
@@ -702,7 +703,8 @@ export function DigitsView({
                       selectedDigit={selectedDigit}
                       onDigitSelect={setSelectedDigit}
                       hotDigitSnapshot={
-                        showHotDigitBot && hotDigitBot.historyReady
+                        showHotDigitBot &&
+                        (hotDigitBot.historyReady || hotDigitBot.snapshot.totalTicks > 0)
                           ? hotDigitBot.snapshot
                           : undefined
                       }
