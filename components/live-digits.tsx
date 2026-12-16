@@ -8,6 +8,7 @@
  */
 
 import { useDigitsTrading } from '../hooks/use-digits-trading';
+import { useHotDigitBot } from '../hooks/use-hot-digit-bot';
 import { useDerivWSContext } from '@/components/custom/deriv-ws-provider';
 import { useLogoSrc } from '@/components/custom/logo-src-provider';
 import { DigitsView } from './digits-view';
@@ -46,6 +47,12 @@ export function LiveDigits({
     isExhausted,
     isAuthenticated: !!auth.wsUrl,
     onAuthWSFailed: logout,
+  });
+  const hotDigitBot = useHotDigitBot({
+    ws,
+    isConnected,
+    isAuthenticated: !!auth.wsUrl,
+    activeSymbol: trading.activeSymbol,
   });
 
   return (
@@ -88,6 +95,7 @@ export function LiveDigits({
       buyResult={trading.buyResult}
       buyError={trading.buyError}
       clearBuyResult={trading.clearBuyResult}
+      hotDigitBot={hotDigitBot}
       appConfig={appConfig}
       editMode={editMode}
       onSelect={onSelect}

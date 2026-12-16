@@ -5,6 +5,10 @@ import { Ban } from 'lucide-react';
 import { toast } from 'sonner';
 import { Localize } from '@deriv-com/translations';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
+import { Button } from '@/components/ui/button';
+import { Input } from '@/components/ui/input';
+import { Label } from '@/components/ui/label';
+import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group';
 import { Footer, FooterBar } from '@/components/custom/footer';
 import { Header } from '@/components/custom/header';
 import { LoginPromptDialog } from '@/components/custom/login-prompt-dialog';
@@ -32,6 +36,7 @@ import type {
 import type { ContractMode, TradeType, DigitStats } from '../lib/types';
 import { ALL_CONTROL_KEYS } from '../lib/app-config';
 import type { ControlKey, DigitsAppConfig } from '../lib/app-config';
+import type { HotDigitBotState } from '@/hooks/use-hot-digit-bot';
 
 /**
  * Desktop no-code column split. Digits has no chart, so the market-data blocks
@@ -104,6 +109,7 @@ export interface DigitsViewProps {
   buyResult: BuyResult | null;
   buyError: string | null;
   clearBuyResult: () => void;
+  hotDigitBot: HotDigitBotState;
   // Branding (used by preview route; no-op in the real app)
   logoSrc?: string;
   appName?: string;
@@ -163,6 +169,7 @@ export function DigitsView({
   buyResult,
   buyError,
   clearBuyResult,
+  hotDigitBot,
   logoSrc,
   appName,
   showAppName,
@@ -197,6 +204,12 @@ export function DigitsView({
   const { localize, locale } = useAppTranslations();
   const digitTradeTypeOptions = getDigitTradeTypeOptions(localize);
   const [showLoginPrompt, setShowLoginPrompt] = useState(false);
+  const showHotDigitBot =
+    !appConfig && tradeType === 'matches-differs' && contractMode === 'DIGITMATCH';
+
+  useEffect(() => {
+    if (!showHotDigitBot && hotDigitBot.running) hotDigitBot.stop();
+  }, [showHotDigitBot, hotDigitBot.running, hotDigitBot.stop]);
 
   // Logged-out Buy opens the login/sign-up prompt instead of sending a buy that
   // would fail with a "Purchase Failed" toast. One gate covers every Buy
@@ -332,6 +345,161 @@ export function DigitsView({
       />
     ) : null;
 
+  const handleAtmToggle = () => {
+    if (hotDigitBot.running) {
+      hotDigitBot.stop();
+      return;
+    }
+    if (authState === 'authenticating') return;
+    if (authState !== 'authenticated') {
+      setShowLoginPrompt(true);
+      return;
+    }
+    hotDigitBot.start();
+  };
+
+  const atmPanel = (
+    <div className="space-y-3">
+      <ToggleGroup
+        type="single"
+        value={contractMode}
+        onValueChange={(value) => {
+          if (value === 'DIGITMATCH' || value === 'DIGITDIFF') setContractMode(value);
+        }}
+        className="w-full gap-0 rounded-full bg-muted p-1"
+      >
+        <ToggleGroupItem
+          value="DIGITMATCH"
+          className="flex-1 rounded-full text-sm font-medium text-muted-foreground data-[state=on]:bg-background data-[state=on]:text-primary data-[state=on]:font-bold data-[state=on]:shadow-sm"
+        >
+          <Localize i18n_default_text="Matches" />
+        </ToggleGroupItem>
+        <ToggleGroupItem
+          value="DIGITDIFF"
+          className="flex-1 rounded-full text-sm font-medium text-muted-foreground data-[state=on]:bg-background data-[state=on]:text-primary data-[state=on]:font-bold data-[state=on]:shadow-sm"
+        >
+          <Localize i18n_default_text="Differs" />
+        </ToggleGroupItem>
+      </ToggleGroup>
+
+      <div className="grid grid-cols-3 gap-2">
+        <div className="space-y-1">
+          <Label htmlFor="atm-total-stake" className="text-[11px] text-muted-foreground">
+            <Localize i18n_default_text="Total Stake" />
+          </Label>
+          <Input
+            id="atm-total-stake"
+            type="number"
+            min={hotDigitBot.minimumStake}
+            step="0.01"
+            value={hotDigitBot.totalStake}
+            onChange={(event) => hotDigitBot.setTotalStake(event.target.value)}
+            onKeyDown={(event) => {
+              if (['e', 'E', '+', '-'].includes(event.key)) event.preventDefault();
+            }}
+            labelRight="USD"
+            className="px-2 text-sm"
+          />
+        </div>
+        <div className="space-y-1">
+          <Label htmlFor="atm-take-profit" className="text-[11px] text-muted-foreground">
+            <Localize i18n_default_text="Take Profit" />
+          </Label>
+          <Input
+            id="atm-take-profit"
+            type="number"
+            min="0.01"
+            step="0.01"
+            value={hotDigitBot.takeProfit}
+            onChange={(event) => hotDigitBot.setTakeProfit(event.target.value)}
+            onKeyDown={(event) => {
+              if (['e', 'E', '+', '-'].includes(event.key)) event.preventDefault();
+            }}
+            labelRight="USD"
+            className="px-2 text-sm"
+          />
+        </div>
+        <div className="space-y-1">
+          <Label htmlFor="atm-stop-loss" className="text-[11px] text-muted-foreground">
+            <Localize i18n_default_text="Stop Loss" />
+          </Label>
+          <Input
+            id="atm-stop-loss"
+            type="number"
+            min="0.01"
+            step="0.01"
+            value={hotDigitBot.stopLoss}
+            onChange={(event) => hotDigitBot.setStopLoss(event.target.value)}
+            onKeyDown={(event) => {
+              if (['e', 'E', '+', '-'].includes(event.key)) event.preventDefault();
+            }}
+            labelRight="USD"
+            className="px-2 text-sm"
+          />
+        </div>
+      </div>
+
+      <div className="flex flex-wrap items-center justify-between gap-1 rounded-lg border border-border bg-muted/30 px-3 py-2 text-xs">
+        <span className="font-medium text-foreground">
+          5 × {formatAmount(hotDigitBot.legStake, locale)} ={' '}
+          {formatAmount(hotDigitBot.actualTotalCost, locale)} USD
+        </span>
+        <span className="text-muted-foreground">
+          DIGITMATCH · 1 tick · HOT 5
+        </span>
+      </div>
+
+      {!hotDigitBot.historyReady && (
+        <p className="text-xs text-muted-foreground">
+          <Localize i18n_default_text="Loading 150-tick history…" />
+        </p>
+      )}
+      {hotDigitBot.openLegs > 0 && (
+        <p className="text-xs text-muted-foreground">
+          {localize('Settling {{count}} basket legs…', { count: hotDigitBot.openLegs })}
+        </p>
+      )}
+      {hotDigitBot.error && (
+        <p role="alert" className="text-xs text-destructive">
+          {hotDigitBot.error}
+        </p>
+      )}
+
+      <Button
+        className="h-12 w-full bg-primary text-base font-bold text-primary-foreground shadow-md shadow-primary/20 hover:bg-primary/90"
+        disabled={
+          !hotDigitBot.running && (!isConnected || !hotDigitBot.historyReady)
+        }
+        onClick={handleAtmToggle}
+      >
+        {hotDigitBot.running ? localize('Stop ATM') : localize('ATM')}
+      </Button>
+
+      <section aria-label="Session performance" className="space-y-2">
+        <h3 className="text-[10px] font-bold tracking-[0.16em] text-muted-foreground">
+          SESSION PERFORMANCE
+        </h3>
+        <div className="grid grid-cols-4 gap-1.5">
+          {[
+            { label: localize('Total Trades'), value: String(hotDigitBot.stats.totalTrades), color: 'text-foreground' },
+            { label: localize('Wins'), value: String(hotDigitBot.stats.wins), color: 'text-emerald-500' },
+            { label: localize('Losses'), value: String(hotDigitBot.stats.losses), color: 'text-rose-500' },
+            {
+              label: localize('Net P&L'),
+              value: `${hotDigitBot.stats.netProfit > 0 ? '+' : ''}${formatAmount(hotDigitBot.stats.netProfit, locale)}`,
+              color: hotDigitBot.stats.netProfit >= 0 ? 'text-emerald-500' : 'text-rose-500',
+            },
+          ].map((item) => (
+            <div key={item.label} className="min-w-0 rounded-lg border border-border bg-muted/30 px-1.5 py-2 text-center">
+              <div className={`truncate text-base font-bold tabular-nums ${item.color}`}>{item.value}</div>
+              <div className="truncate text-[9px] text-muted-foreground">{item.label}</div>
+            </div>
+          ))}
+        </div>
+      </section>
+    </div>
+  );
+
   return (
     <main
       className={`flex flex-col max-lg:h-dvh max-lg:overflow-y-auto lg:overflow-visible ${
@@ -456,33 +624,38 @@ export function DigitsView({
                           digitStats={digitStats}
                           selectedDigit={selectedDigit}
                           onDigitSelect={setSelectedDigit}
+                          hotDigitSnapshot={
+                            showHotDigitBot ? hotDigitBot.snapshot : undefined
+                          }
                         />
                       </div>
                     )}
 
                     {/* Trade controls */}
                     <div className="pt-4 sm:pt-6">
-                      <TradeControls
-                        tradeType={tradeType}
-                        contractMode={contractMode}
-                        onContractModeChange={setContractMode}
-                        selectedDigit={selectedDigit}
-                        isConnected={isConnected}
-                        stake={stake}
-                        onStakeChange={setStake}
-                        duration={duration}
-                        onDurationChange={setDuration}
-                        durationLimits={durationLimits}
-                        proposal={proposal}
-                        isProposalLoading={isProposalLoading}
-                        onBuy={handleBuy}
-                        isBuying={isBuying}
-                        buyResult={buyResult}
-                        buyError={buyError}
-                        onClearBuyResult={clearBuyResult}
-                        isAuthenticated={authState === 'authenticated'}
-                        isMobile
-                      />
+                      {showHotDigitBot ? atmPanel : (
+                        <TradeControls
+                          tradeType={tradeType}
+                          contractMode={contractMode}
+                          onContractModeChange={setContractMode}
+                          selectedDigit={selectedDigit}
+                          isConnected={isConnected}
+                          stake={stake}
+                          onStakeChange={setStake}
+                          duration={duration}
+                          onDurationChange={setDuration}
+                          durationLimits={durationLimits}
+                          proposal={proposal}
+                          isProposalLoading={isProposalLoading}
+                          onBuy={handleBuy}
+                          isBuying={isBuying}
+                          buyResult={buyResult}
+                          buyError={buyError}
+                          onClearBuyResult={clearBuyResult}
+                          isAuthenticated={authState === 'authenticated'}
+                          isMobile
+                        />
+                      )}
                     </div>
                   </div>
                 </CardContent>
@@ -525,6 +698,9 @@ export function DigitsView({
                       digitStats={digitStats}
                       selectedDigit={selectedDigit}
                       onDigitSelect={setSelectedDigit}
+                      hotDigitSnapshot={
+                        showHotDigitBot ? hotDigitBot.snapshot : undefined
+                      }
                     />
                   )}
                 </CardContent>
@@ -539,26 +715,28 @@ export function DigitsView({
                     options={digitTradeTypeOptions}
                     onValueChange={setTradeType}
                   />
-                  <TradeControls
-                    tradeType={tradeType}
-                    contractMode={contractMode}
-                    onContractModeChange={setContractMode}
-                    selectedDigit={selectedDigit}
-                    isConnected={isConnected}
-                    stake={stake}
-                    onStakeChange={setStake}
-                    duration={duration}
-                    onDurationChange={setDuration}
-                    durationLimits={durationLimits}
-                    proposal={proposal}
-                    isProposalLoading={isProposalLoading}
-                    onBuy={handleBuy}
-                    isBuying={isBuying}
-                    buyResult={buyResult}
-                    buyError={buyError}
-                    onClearBuyResult={clearBuyResult}
-                    isAuthenticated={authState === 'authenticated'}
-                  />
+                  {showHotDigitBot ? atmPanel : (
+                    <TradeControls
+                      tradeType={tradeType}
+                      contractMode={contractMode}
+                      onContractModeChange={setContractMode}
+                      selectedDigit={selectedDigit}
+                      isConnected={isConnected}
+                      stake={stake}
+                      onStakeChange={setStake}
+                      duration={duration}
+                      onDurationChange={setDuration}
+                      durationLimits={durationLimits}
+                      proposal={proposal}
+                      isProposalLoading={isProposalLoading}
+                      onBuy={handleBuy}
+                      isBuying={isBuying}
+                      buyResult={buyResult}
+                      buyError={buyError}
+                      onClearBuyResult={clearBuyResult}
+                      isAuthenticated={authState === 'authenticated'}
+                    />
+                  )}
                 </CardContent>
               </Card>
             </div>
