@@ -215,6 +215,7 @@ export interface ConfigurableDigitsControlsProps {
   isBuying: boolean;
   isConnected: boolean;
   isAuthenticated?: boolean;
+  hotDigitPanel?: React.ReactNode;
 
   /** Edit mode — control blocks become selectable (click opens its accordion). */
   editMode?: boolean;
@@ -273,6 +274,7 @@ export function ConfigurableDigitsControls(props: ConfigurableDigitsControlsProp
     isBuying,
     isConnected,
     isAuthenticated,
+    hotDigitPanel,
     editMode,
     onSelect,
     selectedKey,
@@ -889,11 +891,11 @@ export function ConfigurableDigitsControls(props: ConfigurableDigitsControlsProp
     symbol: renderSymbol,
     tick: renderTick,
     digitStats: renderDigitStats,
-    contractMode: renderContractMode,
-    stake: renderStake,
-    duration: renderDuration,
-    prediction: renderPrediction,
-    buy: renderBuy,
+    contractMode: () => hotDigitPanel ?? renderContractMode(),
+    stake: () => hotDigitPanel ? null : renderStake(),
+    duration: () => hotDigitPanel ? null : renderDuration(),
+    prediction: () => hotDigitPanel ? null : renderPrediction(),
+    buy: () => hotDigitPanel ? null : renderBuy(),
   };
 
   // Filtering config.order (not iterating `keys`) keeps the configured

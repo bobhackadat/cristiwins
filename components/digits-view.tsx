@@ -181,10 +181,12 @@ export function DigitsView({
   onReorder,
 }: DigitsViewProps) {
   const isMobile = useIsMobile();
+  const showHotDigitBot =
+    !editMode && tradeType === 'matches-differs' && contractMode === 'DIGITMATCH';
   // Pinning is a mobile affordance: on desktop the controls card grows to fit,
   // so the Buy button is never scroll-clipped and a viewport-wide bar under a
   // 400px column would look detached.
-  const pinBuy = !!appConfig?.buy?.pinned && isMobile;
+  const pinBuy = !!appConfig?.buy?.pinned && isMobile && !showHotDigitBot;
   // With Buy unpinned the footer still has to sit at the end of the mobile
   // column — and a `fixed` footer makes that column reserve clearance for it.
   // That reservation was a guess (`pb-28`, 112px) for a footer that measures
@@ -204,8 +206,6 @@ export function DigitsView({
   const { localize, locale } = useAppTranslations();
   const digitTradeTypeOptions = getDigitTradeTypeOptions(localize);
   const [showLoginPrompt, setShowLoginPrompt] = useState(false);
-  const showHotDigitBot =
-    !appConfig && tradeType === 'matches-differs' && contractMode === 'DIGITMATCH';
 
   useEffect(() => {
     if (!showHotDigitBot && hotDigitBot.running) hotDigitBot.stop();
@@ -336,6 +336,7 @@ export function DigitsView({
         isBuying={isBuying}
         isConnected={isConnected}
         isAuthenticated={authState === 'authenticated'}
+        hotDigitPanel={showHotDigitBot ? atmPanel : undefined}
         editMode={editMode}
         onSelect={onSelect}
         selectedKey={selectedKey}
