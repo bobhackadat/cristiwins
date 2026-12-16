@@ -20,16 +20,11 @@ interface SessionStats {
   netProfit: number;
 }
 
-interface ContractOutcome {
-  won: boolean;
-  payout: number;
-}
-
 interface BasketState {
   symbol: string;
   legStake: number;
   contracts: Map<number, { digit: number; cost: number }>;
-  outcomes: Map<number, ContractOutcome>;
+  settledContractIds: Set<number>;
   subscriptions: Map<number, string>;
   buying: boolean;
   totalCost: number;
@@ -179,12 +174,9 @@ export function useHotDigitBot({
   const finalizeBasket = useCallback(() => {
     const basket = basketRef.current;
     if (!basket || basket.buying || basket.contracts.size === 0) return;
-    if (basket.outcomes.size !== basket.contracts.size) return;
+    if (basket.settledContractIds.size !== basket.contracts.size) return;
 
-    const actualTotalCost =
-      basket.contracts.size === LEG_COUNT
-        ? roundStake(basket.legStake * LEG_COUNT)
-        : roundStake(basket.totalCost);
+    const actualTotalCost = roundStake(basket.totalCost);
     const netProfit = roundStake(basket.totalPayout - actualTotalCost);
     setStatusMessage(`Settled: ${netProfit > 0 ? '+' : ''}$${netProfit.toFixed(2)}`);
     setStats((current) => ({
@@ -240,7 +232,7 @@ export function useHotDigitBot({
         symbol,
         legStake,
         contracts: new Map(),
-        outcomes: new Map(),
+        settledContractIds: new Set(),
         subscriptions: new Map(),
         buying: true,
         totalCost: 0,
@@ -344,7 +336,7 @@ export function useHotDigitBot({
             const subscriptionId = watch.value.subscriptionId;
             if (subscriptionId) {
               basket.subscriptions.set(contractId, subscriptionId);
-              if (basket.outcomes.has(contractId)) {
+              if (basket.settledContractIds.has(contractId)) {
                 void ws.send({ forget: subscriptionId }).catch((forgetError: unknown) => {
                   console.warn('[useHotDigitBot] could not forget settled contract stream', {
                     contractId,
@@ -479,15 +471,21 @@ export function useHotDigitBot({
       }
       const isClosed =
         !!contract.is_sold || !!contract.is_expired || (contract.status && contract.status !== 'open');
-      if (!isClosed || basket.outcomes.has(contract.contract_id)) return;
+      if (!isClosed || basket.settledContractIds.has(contract.contract_id)) return;
 
-      const payout = Number(contract.payout ?? 0);
+      basket.settledContractIds.add(contract.contract_id);
+      const payout =
+        contract.status === 'lost' || (!contract.is_sold && contract.status !== 'won')
+          ? 0
+          : Number(contract.payout ?? 0);
       const profit = Number(contract.profit ?? 0);
-      const won = contract.status === 'won' || profit > 0;
-      basket.outcomes.set(contract.contract_id, { won, payout: Number.isFinite(payout) ? payout : 0 });
-      basket.totalPayout = roundStake(basket.totalPayout + (Number.isFinite(payout) ? payout : 0));
+      const won = contract.status === 'won' || (contract.status !== 'lost' && profit > 0);
+      const finalPayout = Number.isFinite(payout) ? payout : 0;
+      basket.totalPayout = roundStake(basket.totalPayout + finalPayout);
       basket.anyWin ||= won;
-      setStatusMessage(`Settling contracts (${basket.outcomes.size}/${basket.contracts.size})...`);
+      setStatusMessage(
+        `Settling contracts (${basket.settledContractIds.size}/${basket.contracts.size})...`
+      );
       finalizeBasketRef.current();
     });
 
