@@ -10,7 +10,8 @@ import { pipSizeFromPip } from '@/lib/digit-stats';
 const MIN_TOTAL_STAKE = 1.75;
 const DEFAULT_TOTAL_STAKE = 2;
 const LEG_COUNT = 5;
-const ROUND_COOLDOWN_MS = 1200;
+const BUY_STAGGER_MS = 65;
+const ROUND_COOLDOWN_MS = 2500;
 const RATE_LIMIT_BACKOFF_MS = 4000;
 
 interface SessionStats {
@@ -23,13 +24,12 @@ interface SessionStats {
 interface BasketState {
   symbol: string;
   legStake: number;
-  contracts: Map<number, { digit: number; cost: number }>;
+  contracts: Map<number, { digit: number; cost: number; expectedPayout: number }>;
   settledContractIds: Set<number>;
   subscriptions: Map<number, string>;
   buying: boolean;
   totalCost: number;
   totalPayout: number;
-  anyWin: boolean;
   failures: number;
 }
 
@@ -181,8 +181,8 @@ export function useHotDigitBot({
     setStatusMessage(`Settled: ${netProfit > 0 ? '+' : ''}$${netProfit.toFixed(2)}`);
     setStats((current) => ({
       totalTrades: current.totalTrades + 1,
-      wins: current.wins + (basket.anyWin ? 1 : 0),
-      losses: current.losses + (basket.anyWin ? 0 : 1),
+      wins: current.wins + (netProfit > 0 ? 1 : 0),
+      losses: current.losses + (netProfit <= 0 ? 1 : 0),
       netProfit: roundStake(current.netProfit + netProfit),
     }));
 
@@ -237,7 +237,6 @@ export function useHotDigitBot({
         buying: true,
         totalCost: 0,
         totalPayout: 0,
-        anyWin: false,
         failures: 0,
       };
       basketRef.current = basket;
@@ -272,9 +271,12 @@ export function useHotDigitBot({
       };
 
       void Promise.allSettled(
-        digits.map((digit) =>
-          buyLeg(digit)
-        )
+        digits.map(async (digit, index) => {
+          if (index > 0) {
+            await new Promise((resolve) => setTimeout(resolve, index * BUY_STAGGER_MS));
+          }
+          return buyLeg(digit);
+        })
       )
         .then(async (purchases) => {
           if (basketRef.current !== basket) return;
@@ -296,12 +298,16 @@ export function useHotDigitBot({
               continue;
             }
 
-            const { contract_id: contractId, buy_price: buyPrice } = purchase.value.buy;
+            const buyResponse = purchase.value;
+            const contractId = buyResponse.buy.contract_id;
+            const buyPrice = Number(buyResponse.buy?.buy_price ?? legStake);
+            const expectedPayout = Number(buyResponse.buy?.payout ?? 0);
             basket.contracts.set(contractId, {
               digit: digits[index],
-              cost: Number(buyPrice),
+              cost: buyPrice,
+              expectedPayout,
             });
-            basket.totalCost = roundStake(basket.totalCost + Number(buyPrice));
+            basket.totalCost = roundStake(basket.totalCost + buyPrice);
             purchased.push({ contractId, digit: digits[index] });
           }
           setOpenLegs(basket.contracts.size);
@@ -474,15 +480,13 @@ export function useHotDigitBot({
       if (!isClosed || basket.settledContractIds.has(contract.contract_id)) return;
 
       basket.settledContractIds.add(contract.contract_id);
-      const payout =
-        contract.status === 'lost' || (!contract.is_sold && contract.status !== 'won')
-          ? 0
-          : Number(contract.payout ?? 0);
       const profit = Number(contract.profit ?? 0);
-      const won = contract.status === 'won' || (contract.status !== 'lost' && profit > 0);
+      const won = contract.status === 'won' || profit > 0;
+      const expectedPayout =
+        basket.contracts.get(contract.contract_id)?.expectedPayout ?? 0;
+      const payout = won ? Number(contract.payout || expectedPayout) : 0;
       const finalPayout = Number.isFinite(payout) ? payout : 0;
       basket.totalPayout = roundStake(basket.totalPayout + finalPayout);
-      basket.anyWin ||= won;
       setStatusMessage(
         `Settling contracts (${basket.settledContractIds.size}/${basket.contracts.size})...`
       );
