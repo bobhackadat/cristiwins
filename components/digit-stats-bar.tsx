@@ -33,8 +33,8 @@ export function DigitStatsBar({
       </span>
       {hotDigitSnapshot && (
         <div className="mb-2 w-fit rounded-full border border-primary/30 bg-primary/10 px-2.5 py-1 font-mono text-[10px] font-semibold text-primary sm:text-xs">
-          HOT 5: [{hotDigitSnapshot.hotDigits.join(', ')}] • SHARE{' '}
-          {formatPercent(hotDigitSnapshot.topFiveShare, 1, locale)}
+          HOT 7: [{hotDigitSnapshot.hotDigits.join(', ')}] • SHARE{' '}
+          {formatPercent(hotDigitSnapshot.topSevenShare, 1, locale)}
         </div>
       )}
       <div className="flex-1 flex items-center min-h-0">

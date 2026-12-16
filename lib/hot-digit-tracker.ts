@@ -23,6 +23,7 @@ export interface HotDigitSnapshot {
   rankedDigits: DigitMastery[];
   hotDigits: number[];
   topFiveShare: number;
+  topSevenShare: number;
   chiSquare: number;
   klDivergence: number;
   totalTicks: number;
@@ -251,6 +252,7 @@ export class HotDigitTracker {
   snapshot(): HotDigitSnapshot {
     const rankedDigits: DigitMastery[] = [];
     let topFiveCount = 0;
+    let topSevenCount = 0;
     let chiSquare = 0;
     let klDivergence = 0;
     const total = this.ringSize;
@@ -274,16 +276,18 @@ export class HotDigitTracker {
     }
 
     rankedDigits.sort((a, b) => b.mastery - a.mastery || b.frequency - a.frequency);
-    const hotDigits = new Array<number>(5);
-    for (let i = 0; i < 5; i++) {
+    const hotDigits = new Array<number>(7);
+    for (let i = 0; i < hotDigits.length; i++) {
       hotDigits[i] = rankedDigits[i].digit;
-      topFiveCount += this.rollingCounts[hotDigits[i]];
+      topSevenCount += this.rollingCounts[hotDigits[i]];
+      if (i < 5) topFiveCount += this.rollingCounts[hotDigits[i]];
     }
 
     return {
       rankedDigits,
       hotDigits,
       topFiveShare: total ? (topFiveCount / total) * 100 : 0,
+      topSevenShare: total ? (topSevenCount / total) * 100 : 0,
       chiSquare,
       klDivergence,
       totalTicks: this.ticks,

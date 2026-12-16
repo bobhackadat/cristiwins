@@ -7,11 +7,11 @@ import { HotDigitTracker, digitFromPrice } from '@/lib/hot-digit-tracker';
 import type { HotDigitSnapshot } from '@/lib/hot-digit-tracker';
 import { pipSizeFromPip } from '@/lib/digit-stats';
 
-const MIN_TOTAL_STAKE = 1.75;
-const DEFAULT_TOTAL_STAKE = 2;
-const LEG_COUNT = 5;
-const BUY_STAGGER_MS = 120;
-const ROUND_COOLDOWN_MS = 3800;
+const MIN_TOTAL_STAKE = 2.45;
+const DEFAULT_TOTAL_STAKE = 3.5;
+const LEG_COUNT = 7;
+const BUY_STAGGER_MS = 100;
+const ROUND_COOLDOWN_MS = 4200;
 const RATE_LIMIT_BACKOFF_MS = 4000;
 
 interface SessionStats {
@@ -46,8 +46,9 @@ const emptySnapshot: HotDigitSnapshot = {
     frequency: 0,
     gap: 0,
   })),
-  hotDigits: [0, 1, 2, 3, 4],
+  hotDigits: [0, 1, 2, 3, 4, 5, 6],
   topFiveShare: 0,
+  topSevenShare: 0,
   chiSquare: 0,
   klDivergence: 0,
   totalTicks: 0,
@@ -151,7 +152,7 @@ export function useHotDigitBot({
     }
     const stake = Number(stakeRef.current);
     if (!Number.isFinite(stake) || stake < MIN_TOTAL_STAKE) {
-      setError('Total stake must be at least $1.75.');
+      setError('Total stake must be at least $2.45.');
       return;
     }
     if (![takeProfitRef.current, stopLossRef.current].every((value) => {
@@ -162,7 +163,7 @@ export function useHotDigitBot({
       return;
     }
     if (basketRef.current) {
-      setError('The current 5-leg basket is still settling.');
+      setError('The current 7-leg basket is still settling.');
       return;
     }
     if (runningRef.current) return;
@@ -269,7 +270,7 @@ export function useHotDigitBot({
         runningRef.current = false;
         setRunning(false);
         cleanupContractStream();
-        setError('Total stake must be at least $1.75.');
+        setError('Total stake must be at least $2.45.');
         return;
       }
 
@@ -289,7 +290,7 @@ export function useHotDigitBot({
       lastRoundStartRef.current = Date.now();
       setError(null);
       setOpenLegs(LEG_COUNT);
-      setStatusMessage(`Buying 5 DIGITMATCH contracts for [${digits.join(', ')}]...`);
+      setStatusMessage(`Buying 7 DIGITMATCH contracts for [${digits.join(', ')}]...`);
 
       const buyLeg = async (digit: number): Promise<BuyResponse> => {
         while (true) {
@@ -385,9 +386,9 @@ export function useHotDigitBot({
           setRunning(false);
           const message = purchaseError instanceof Error
             ? purchaseError.message
-            : 'Unable to purchase the 5-leg basket.';
+            : 'Unable to purchase the 7-leg basket.';
           setStatusMessage(`Basket purchase failed: ${message}`);
-          setError(`Unable to purchase the 5-leg basket: ${message}`);
+          setError(`Unable to purchase the 7-leg basket: ${message}`);
           if (basket.contracts.size === 0) {
             basketRef.current = null;
             setOpenLegs(0);
