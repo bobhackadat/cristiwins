@@ -9,7 +9,7 @@ import { pipSizeFromPip } from '@/lib/digit-stats';
 const MIN_TOTAL_STAKE = 1.75;
 const DEFAULT_TOTAL_STAKE = 2;
 const LEG_COUNT = 5;
-const ROUND_COOLDOWN_MS = 2500;
+const ROUND_COOLDOWN_MS = 1200;
 
 interface SessionStats {
   totalTrades: number;
@@ -92,7 +92,6 @@ export function useHotDigitBot({
   const queuedTicksRef = useRef<Array<{ quote: number; epoch: number; id?: string }>>([]);
   const historyBoundaryRef = useRef({ epoch: 0, quote: Number.NaN, skipped: false });
   const lastTickIdRef = useRef('');
-  const ticksSinceStartRef = useRef(0);
   const lastRoundStartRef = useRef(0);
   const stakeRef = useRef(totalStake);
   const takeProfitRef = useRef(takeProfit);
@@ -140,7 +139,6 @@ export function useHotDigitBot({
       return;
     }
     setError(null);
-    ticksSinceStartRef.current = 0;
     lastRoundStartRef.current = 0;
     runningRef.current = true;
     setRunning(true);
@@ -383,17 +381,11 @@ export function useHotDigitBot({
           }
 
           if (runningRef.current) {
-            ticksSinceStartRef.current++;
-            const threshold = ticksSinceStartRef.current > 4 ? 51 : 53;
             const current = snapshotRef.current;
-            // A balanced ten-digit window can put the top five at exactly 50%.
-            const reachesMinimumShare =
-              ticksSinceStartRef.current > 5 && current.topFiveShare >= 50;
             if (
               !basketRef.current &&
               Date.now() - lastRoundStartRef.current >= ROUND_COOLDOWN_MS &&
-              current.totalTicks >= 150 &&
-              (current.topFiveShare >= threshold || reachesMinimumShare)
+              (historyReadyRef.current || current.totalTicks >= 10)
             ) {
               executeBasketRef.current(current.hotDigits);
             }
@@ -463,7 +455,6 @@ export function useHotDigitBot({
     queuedTicksRef.current = [];
     historyBoundaryRef.current = { epoch: 0, quote: Number.NaN, skipped: false };
     lastTickIdRef.current = '';
-    ticksSinceStartRef.current = 0;
     runningRef.current = false;
     setRunning(false);
 
