@@ -49,6 +49,9 @@ const emptySnapshot: HotDigitSnapshot = {
   hotDigits: [0, 1, 2, 3, 4, 5, 6],
   topFiveShare: 0,
   topSevenShare: 0,
+  recentHot7HitsInLast2: 0,
+  shadowHot7HitRate20: 0,
+  entryScore: 0,
   chiSquare: 0,
   klDivergence: 0,
   totalTicks: 0,
@@ -103,6 +106,10 @@ export function useHotDigitBot({
   const queuedTicksRef = useRef<Array<{ quote: number; epoch: number }>>([]);
   const historyBoundaryRef = useRef({ epoch: 0, quote: Number.NaN, skipped: false });
   const lastRoundStartRef = useRef(0);
+  const entryTicksAfterCooldownRef = useRef(0);
+  const coldStreakShieldRef = useRef(false);
+  const coldShieldWaitTicksRef = useRef(0);
+  const coldShieldReadyRef = useRef(false);
   const stakeRef = useRef(totalStake);
   const takeProfitRef = useRef(takeProfit);
   const stopLossRef = useRef(stopLoss);
@@ -201,7 +208,11 @@ export function useHotDigitBot({
         contractStreamRef.current = { ws, subscriptionId };
         contractStreamReadyRef.current = true;
         if (historyReadyRef.current || snapshotRef.current.totalTicks >= 5) {
-          executeBasketRef.current(snapshotRef.current.hotDigits);
+          setStatusMessage(
+            coldStreakShieldRef.current
+              ? `Cold-streak shield: waiting for a HOT 7 hit (${coldShieldWaitTicksRef.current}/4t)...`
+              : 'Waiting for HOT 7 cluster confirmation (0/3t)...'
+          );
         }
       })
       .catch((streamError: unknown) => {
@@ -230,6 +241,11 @@ export function useHotDigitBot({
 
     const actualTotalCost = roundStake(basket.totalCost);
     const netProfit = roundStake(basket.totalPayout - actualTotalCost);
+    if (netProfit <= 0) {
+      coldStreakShieldRef.current = true;
+      coldShieldWaitTicksRef.current = 0;
+      coldShieldReadyRef.current = false;
+    }
     setStatusMessage(`Settled: ${netProfit > 0 ? '+' : ''}$${netProfit.toFixed(2)}`);
     setStats((current) => ({
       totalTrades: current.totalTrades + 1,
@@ -290,7 +306,7 @@ export function useHotDigitBot({
       lastRoundStartRef.current = Date.now();
       setError(null);
       setOpenLegs(LEG_COUNT);
-      setStatusMessage(`Buying 7 DIGITMATCH contracts for [${digits.join(', ')}]...`);
+      setStatusMessage(`Buying 7 HOT digits [${digits.join(', ')}]...`);
 
       const buyLeg = async (digit: number): Promise<BuyResponse> => {
         while (true) {
@@ -437,10 +453,22 @@ export function useHotDigitBot({
       }
     }
 
+    const incomingDigit = digitFromPrice(tick.quote, pipSizeRef.current);
+    const predictedHot7Hit = snapshotRef.current.hotDigits.includes(incomingDigit);
     trackerRef.current?.ingestPrice(tick.quote, pipSizeRef.current);
     publishSnapshotRef.current();
 
     const current = snapshotRef.current;
+    if (coldStreakShieldRef.current) {
+      coldShieldWaitTicksRef.current++;
+      if (
+        (predictedHot7Hit && current.recentHot7HitsInLast2 >= 1) ||
+        coldShieldWaitTicksRef.current >= 4
+      ) {
+        coldStreakShieldRef.current = false;
+        coldShieldReadyRef.current = true;
+      }
+    }
     if (!historyReadyRef.current && current.totalTicks >= 150) {
       historyReadyRef.current = true;
       setHistoryReady(true);
@@ -454,7 +482,30 @@ export function useHotDigitBot({
         !basketRef.current &&
         Date.now() - lastRoundStartRef.current >= ROUND_COOLDOWN_MS
       ) {
-        executeBasketRef.current(current.hotDigits);
+        const ticksAfterCooldown = entryTicksAfterCooldownRef.current + 1;
+        entryTicksAfterCooldownRef.current = ticksAfterCooldown;
+        if (coldStreakShieldRef.current) {
+          setStatusMessage(
+            `Cold-streak shield: waiting for a HOT 7 hit (${Math.min(coldShieldWaitTicksRef.current, 4)}/4t)...`
+          );
+        } else if (coldShieldReadyRef.current) {
+          coldShieldReadyRef.current = false;
+          entryTicksAfterCooldownRef.current = 0;
+          executeBasketRef.current(current.hotDigits);
+        } else if (
+          current.recentHot7HitsInLast2 >= 1 &&
+          current.topSevenShare >= 71.2
+        ) {
+          entryTicksAfterCooldownRef.current = 0;
+          executeBasketRef.current(current.hotDigits);
+        } else if (ticksAfterCooldown >= 4) {
+          entryTicksAfterCooldownRef.current = 0;
+          executeBasketRef.current(current.hotDigits);
+        } else {
+          setStatusMessage(
+            `Waiting for HOT 7 cluster confirmation (${ticksAfterCooldown}/3t)...`
+          );
+        }
       }
     }
   }, []);

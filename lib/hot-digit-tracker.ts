@@ -26,6 +26,9 @@ export interface HotDigitSnapshot {
   hotDigits: number[];
   topFiveShare: number;
   topSevenShare: number;
+  recentHot7HitsInLast2: number;
+  shadowHot7HitRate20: number;
+  entryScore: number;
   chiSquare: number;
   klDivergence: number;
   totalTicks: number;
@@ -65,6 +68,8 @@ export class HotDigitTracker {
   private readonly ring = new Uint8Array(HISTORY_SIZE);
   private readonly ring25 = new Uint8Array(SHORT_WINDOW);
   private readonly ring50 = new Uint8Array(MEDIUM_WINDOW);
+  private readonly hotPredictionMask = new Uint8Array(DIGIT_COUNT);
+  private readonly shadowHitRing = new Uint8Array(20);
   private readonly gaps = new Uint8Array(DIGIT_COUNT);
   private readonly hazardTrials = new Float64Array(MAX_GAP + 1);
   private readonly hazardHits = new Float64Array(MAX_GAP + 1);
@@ -107,6 +112,11 @@ export class HotDigitTracker {
   private ring25Head = 0;
   private ring50Size = 0;
   private ring50Head = 0;
+  private shadowHitSize = 0;
+  private shadowHitHead = 0;
+  private shadowHitCount = 0;
+  private previousHot7Hit = 0;
+  private recentHot7HitsInLast2 = 0;
   private ticks = 0;
 
   constructor(symbol: string) {
@@ -117,10 +127,13 @@ export class HotDigitTracker {
     this.rateVariance.fill(0.1);
     this.loadWeights();
     this.refreshExpertPredictions();
+    this.refreshHotPredictionMask();
   }
 
   ingestHistory(digits: readonly number[]): void {
     this.resetEvidence();
+    this.refreshExpertPredictions();
+    this.refreshHotPredictionMask();
     const start = Math.max(0, digits.length - HISTORY_SIZE);
     for (let i = start; i < digits.length; i++) {
       const digit = digits[i];
@@ -138,6 +151,18 @@ export class HotDigitTracker {
 
   ingestDigit(digit: number, persist = true): void {
     if (!Number.isInteger(digit) || digit < 0 || digit >= DIGIT_COUNT) return;
+
+    const hot7Hit = this.hotPredictionMask[digit];
+    if (this.shadowHitSize === this.shadowHitRing.length) {
+      this.shadowHitCount -= this.shadowHitRing[this.shadowHitHead];
+    } else {
+      this.shadowHitSize++;
+    }
+    this.shadowHitRing[this.shadowHitHead] = hot7Hit;
+    this.shadowHitHead = (this.shadowHitHead + 1) % this.shadowHitRing.length;
+    this.shadowHitCount += hot7Hit;
+    this.recentHot7HitsInLast2 = this.previousHot7Hit + hot7Hit;
+    this.previousHot7Hit = hot7Hit;
 
     this.updateExpertWeights(digit);
     this.recordMotifTransition(digit);
@@ -258,6 +283,7 @@ export class HotDigitTracker {
     this.historyDepth = Math.min(this.historyDepth + 1, 5);
     this.ticks++;
     this.refreshExpertPredictions();
+    this.refreshHotPredictionMask();
     if (persist && this.ticks % PERSIST_EVERY === 0) this.persistWeights();
   }
 
@@ -300,6 +326,17 @@ export class HotDigitTracker {
       hotDigits,
       topFiveShare: total ? (topFiveCount / total) * 100 : 0,
       topSevenShare: total ? (topSevenCount / total) * 100 : 0,
+      recentHot7HitsInLast2: this.recentHot7HitsInLast2,
+      shadowHot7HitRate20: this.shadowHitSize
+        ? (this.shadowHitCount / this.shadowHitSize) * 100
+        : 0,
+      entryScore:
+        ((total ? (topSevenCount / total) * 100 : 0) +
+          this.recentHot7HitsInLast2 * 50 +
+          (this.shadowHitSize
+            ? (this.shadowHitCount / this.shadowHitSize) * 100
+            : 0)) /
+        3,
       chiSquare,
       klDivergence,
       totalTicks: this.ticks,
@@ -355,6 +392,8 @@ export class HotDigitTracker {
     this.ring.fill(0);
     this.ring25.fill(0);
     this.ring50.fill(0);
+    this.hotPredictionMask.fill(0);
+    this.shadowHitRing.fill(0);
     this.gaps.fill(0);
     this.hazardTrials.fill(0);
     this.hazardHits.fill(0);
@@ -388,7 +427,33 @@ export class HotDigitTracker {
     this.ring25Head = 0;
     this.ring50Size = 0;
     this.ring50Head = 0;
+    this.shadowHitSize = 0;
+    this.shadowHitHead = 0;
+    this.shadowHitCount = 0;
+    this.previousHot7Hit = 0;
+    this.recentHot7HitsInLast2 = 0;
     this.ticks = 0;
+  }
+
+  private refreshHotPredictionMask(): void {
+    this.hotPredictionMask.fill(0);
+    for (let rank = 0; rank < 7; rank++) {
+      let bestDigit = -1;
+      for (let digit = 0; digit < DIGIT_COUNT; digit++) {
+        if (this.hotPredictionMask[digit]) continue;
+        if (
+          bestDigit < 0 ||
+          this.expertOutput[digit] > this.expertOutput[bestDigit] ||
+          (this.expertOutput[digit] === this.expertOutput[bestDigit] &&
+            (this.rollingCounts[digit] > this.rollingCounts[bestDigit] ||
+              (this.rollingCounts[digit] === this.rollingCounts[bestDigit] &&
+                digit < bestDigit)))
+        ) {
+          bestDigit = digit;
+        }
+      }
+      if (bestDigit >= 0) this.hotPredictionMask[bestDigit] = 1;
+    }
   }
 
   private updateExpertWeights(actualDigit: number): void {
