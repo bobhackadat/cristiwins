@@ -455,7 +455,7 @@ export function useHotDigitBot({
 
     const incomingDigit = digitFromPrice(tick.quote, pipSizeRef.current);
     const predictedHot7Hit = snapshotRef.current.hotDigits.includes(incomingDigit);
-    trackerRef.current?.ingestPrice(tick.quote, pipSizeRef.current);
+    trackerRef.current?.ingestPriceTick(tick.quote, pipSizeRef.current);
     publishSnapshotRef.current();
 
     const current = snapshotRef.current;
@@ -606,11 +606,7 @@ export function useHotDigitBot({
         const times = response.history?.times ?? [];
         const count = Math.min(prices.length, 150);
         const start = prices.length - count;
-        const digits = new Array<number>(count);
-        for (let i = 0; i < count; i++) {
-          digits[i] = digitFromPrice(prices[start + i], symbolPipSize);
-        }
-        tracker.ingestHistory(digits);
+        tracker.ingestPriceHistory(prices.slice(start), symbolPipSize);
         const lastIndex = prices.length - 1;
         historyBoundaryRef.current = {
           epoch: times[lastIndex] ?? 0,
@@ -630,7 +626,7 @@ export function useHotDigitBot({
             boundary.skipped = true;
             continue;
           }
-          tracker.ingestPrice(tick.quote, symbolPipSize);
+          tracker.ingestPriceTick(tick.quote, symbolPipSize);
         }
         queuedTicksRef.current = [];
         historyLoadedRef.current = true;

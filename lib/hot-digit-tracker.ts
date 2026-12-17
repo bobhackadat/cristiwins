@@ -3,12 +3,14 @@ const HISTORY_SIZE = 150;
 const SHORT_WINDOW = 25;
 const MEDIUM_WINDOW = 50;
 const MAX_GAP = 30;
-const EXPERT_COUNT = 14;
+const EXISTING_EXPERT_COUNT = 14;
+const EXPERT_COUNT = EXISTING_EXPERT_COUNT + 4;
 const MOTIF_SLOTS = 512;
-const FAST_LEARNING_RATE = 0.28;
-const STABLE_LEARNING_RATE = 0.08;
+const META_LEARNING_RATE = 0.08;
+const META_L2_REGULARIZATION = 0.0005;
 const PERSIST_EVERY = 25;
 const DIRICHLET_STRENGTH = 10;
+const JOINT_WINDOW_SIZE = 15;
 const DECAY_ULTRA = 0.9;
 const DECAY_FAST = 0.955;
 const DECAY_WAVE = 0.982;
@@ -82,6 +84,13 @@ export class HotDigitTracker {
   private readonly transitions3 = new Float64Array(DIGIT_COUNT ** 4);
   private readonly transitions4 = new Float64Array(DIGIT_COUNT ** 5);
   private readonly transitions5 = new Float64Array(DIGIT_COUNT ** 6);
+  private readonly transitionProbabilities = new Float64Array(DIGIT_COUNT ** 2);
+  private readonly lookaheadScratch = new Float64Array(DIGIT_COUNT);
+  private readonly priceDeltaTransitions = new Float64Array(30 * DIGIT_COUNT);
+  private readonly jointWindowMasks = new Uint16Array(HISTORY_SIZE);
+  private readonly jointCooccurrence = new Float64Array(DIGIT_COUNT ** 2);
+  private readonly basketSelected = new Uint8Array(DIGIT_COUNT);
+  private readonly basketScratch = new Float64Array(DIGIT_COUNT);
   private readonly skip1 = new Float64Array(DIGIT_COUNT ** 2);
   private readonly skip2 = new Float64Array(DIGIT_COUNT ** 2);
   private readonly periodicTransitions = new Float64Array(11 * DIGIT_COUNT ** 2);
@@ -93,8 +102,10 @@ export class HotDigitTracker {
   private readonly parity = new Float64Array(2);
   private readonly halfBoard = new Float64Array(2);
   private readonly modulo3 = new Float64Array(3);
-  private readonly fastExpertWeights = new Float64Array(EXPERT_COUNT);
-  private readonly stableExpertWeights = new Float64Array(EXPERT_COUNT);
+  private readonly expertLogits = new Float64Array(EXPERT_COUNT);
+  private readonly expertWeights = new Float64Array(EXPERT_COUNT);
+  private readonly metaGradientScratch = new Float64Array(EXPERT_COUNT);
+  private readonly brierResiduals = new Float64Array(DIGIT_COUNT);
   private readonly expertPredictions = new Float64Array(EXPERT_COUNT * DIGIT_COUNT);
   private readonly expertScratch = new Float64Array(DIGIT_COUNT);
   private readonly expertOutput = new Float64Array(DIGIT_COUNT);
@@ -112,19 +123,22 @@ export class HotDigitTracker {
   private ring25Head = 0;
   private ring50Size = 0;
   private ring50Head = 0;
+  private jointWindowCount = 0;
+  private jointWindowHead = 0;
   private shadowHitSize = 0;
   private shadowHitHead = 0;
   private shadowHitCount = 0;
   private previousHot7Hit = 0;
   private recentHot7HitsInLast2 = 0;
   private ticks = 0;
+  private lastPrice = 0;
+  private hasLastPrice = false;
 
   constructor(symbol: string) {
-    this.storageKey = `hd_mastery_v4_${symbol}`;
-    this.fastExpertWeights.fill(1 / EXPERT_COUNT);
-    this.stableExpertWeights.fill(1 / EXPERT_COUNT);
+    this.storageKey = `hd_mastery_v5_${symbol}`;
     this.latentRate.fill(1 / DIGIT_COUNT);
     this.rateVariance.fill(0.1);
+    this.refreshExpertWeights();
     this.loadWeights();
     this.refreshExpertPredictions();
     this.refreshHotPredictionMask();
@@ -132,6 +146,7 @@ export class HotDigitTracker {
 
   ingestHistory(digits: readonly number[]): void {
     this.resetEvidence();
+    this.refreshExpertWeights();
     this.refreshExpertPredictions();
     this.refreshHotPredictionMask();
     const start = Math.max(0, digits.length - HISTORY_SIZE);
@@ -142,16 +157,65 @@ export class HotDigitTracker {
       }
     }
     this.refreshExpertPredictions();
+    this.refreshHotPredictionMask();
   }
 
   ingestPrice(price: number, pipSize: number): void {
-    const digit = digitFromPrice(price, pipSize);
-    if (digit >= 0 && digit < DIGIT_COUNT) this.ingestDigit(digit, true);
+    this.ingestPriceTick(price, pipSize);
+  }
+
+  ingestPriceTick(price: number, decimals: number, isHistory = false): void {
+    if (
+      !Number.isFinite(price) ||
+      !Number.isInteger(decimals) ||
+      decimals < 0 ||
+      decimals > 100
+    ) {
+      return;
+    }
+
+    const digit = digitFromPrice(price, decimals);
+    if (digit < 0 || digit >= DIGIT_COUNT) return;
+    let direction = 1;
+    if (this.hasLastPrice) {
+      direction = price < this.lastPrice ? 0 : price > this.lastPrice ? 2 : 1;
+    }
+    this.ingestDigitWithDirection(digit, direction, !isHistory);
+    this.lastPrice = price;
+    this.hasLastPrice = true;
+  }
+
+  ingestPriceHistory(prices: number[], decimals: number): void {
+    if (
+      !Number.isInteger(decimals) ||
+      decimals < 0 ||
+      decimals > 100
+    ) {
+      return;
+    }
+    this.resetEvidence();
+    this.refreshExpertWeights();
+    this.refreshExpertPredictions();
+    this.refreshHotPredictionMask();
+    const start = Math.max(0, prices.length - HISTORY_SIZE);
+    for (let i = start; i < prices.length; i++) {
+      this.ingestPriceTick(prices[i], decimals, true);
+    }
+    this.refreshExpertPredictions();
+    this.refreshHotPredictionMask();
   }
 
   ingestDigit(digit: number, persist = true): void {
     if (!Number.isInteger(digit) || digit < 0 || digit >= DIGIT_COUNT) return;
+    this.hasLastPrice = false;
+    this.ingestDigitWithDirection(digit, 1, persist);
+  }
 
+  private ingestDigitWithDirection(
+    digit: number,
+    direction: number,
+    persist: boolean
+  ): void {
     const hot7Hit = this.hotPredictionMask[digit];
     if (this.shadowHitSize === this.shadowHitRing.length) {
       this.shadowHitCount -= this.shadowHitRing[this.shadowHitHead];
@@ -164,9 +228,13 @@ export class HotDigitTracker {
     this.recentHot7HitsInLast2 = this.previousHot7Hit + hot7Hit;
     this.previousHot7Hit = hot7Hit;
 
-    this.updateExpertWeights(digit);
+    this.updateMetaWeights(digit);
     this.recordMotifTransition(digit);
     this.recordPeriodicTransitions(digit);
+    if (this.previous >= 0) {
+      const state = (this.previous * 3 + direction) * DIGIT_COUNT;
+      this.priceDeltaTransitions[state + digit]++;
+    }
 
     if (this.ringSize === HISTORY_SIZE) {
       this.rollingCounts[this.ring[this.ringHead]]--;
@@ -176,6 +244,7 @@ export class HotDigitTracker {
     this.ring[this.ringHead] = digit;
     this.ringHead = (this.ringHead + 1) % HISTORY_SIZE;
     this.rollingCounts[digit]++;
+    this.recordJointWindow();
 
     if (this.ring25Size === SHORT_WINDOW) {
       this.rolling25[this.ring25[this.ring25Head]]--;
@@ -315,10 +384,13 @@ export class HotDigitTracker {
 
     rankedDigits.sort((a, b) => b.mastery - a.mastery || b.frequency - a.frequency);
     const hotDigits = new Array<number>(7);
-    for (let i = 0; i < hotDigits.length; i++) {
-      hotDigits[i] = rankedDigits[i].digit;
-      topSevenCount += this.rollingCounts[hotDigits[i]];
-      if (i < 5) topFiveCount += this.rollingCounts[hotDigits[i]];
+    let selectedCount = 0;
+    for (const ranked of rankedDigits) {
+      if (!this.hotPredictionMask[ranked.digit]) continue;
+      hotDigits[selectedCount] = ranked.digit;
+      topSevenCount += this.rollingCounts[ranked.digit];
+      if (selectedCount < 5) topFiveCount += this.rollingCounts[ranked.digit];
+      selectedCount++;
     }
 
     return {
@@ -406,6 +478,14 @@ export class HotDigitTracker {
     this.transitions3.fill(0);
     this.transitions4.fill(0);
     this.transitions5.fill(0);
+    this.transitionProbabilities.fill(0);
+    this.lookaheadScratch.fill(0);
+    this.priceDeltaTransitions.fill(0);
+    this.jointWindowMasks.fill(0);
+    this.jointCooccurrence.fill(0);
+    this.basketSelected.fill(0);
+    this.basketScratch.fill(0);
+    this.brierResiduals.fill(0);
     this.skip1.fill(0);
     this.skip2.fill(0);
     this.periodicTransitions.fill(0);
@@ -427,67 +507,151 @@ export class HotDigitTracker {
     this.ring25Head = 0;
     this.ring50Size = 0;
     this.ring50Head = 0;
+    this.jointWindowCount = 0;
+    this.jointWindowHead = 0;
     this.shadowHitSize = 0;
     this.shadowHitHead = 0;
     this.shadowHitCount = 0;
     this.previousHot7Hit = 0;
     this.recentHot7HitsInLast2 = 0;
     this.ticks = 0;
+    this.lastPrice = 0;
+    this.hasLastPrice = false;
   }
 
   private refreshHotPredictionMask(): void {
-    this.hotPredictionMask.fill(0);
+    this.optimizeBasket(this.expertOutput, this.hotPredictionMask);
+  }
+
+  private recordJointWindow(): void {
+    if (this.ringSize < JOINT_WINDOW_SIZE) return;
+    let mask = 0;
+    for (let distance = 1; distance <= JOINT_WINDOW_SIZE; distance++) {
+      const index =
+        (this.ringHead - distance + HISTORY_SIZE) % HISTORY_SIZE;
+      mask |= 1 << this.ring[index];
+    }
+
+    if (this.jointWindowCount === HISTORY_SIZE) {
+      this.updateJointMatrix(this.jointWindowMasks[this.jointWindowHead], -1);
+    } else {
+      this.jointWindowCount++;
+    }
+    this.jointWindowMasks[this.jointWindowHead] = mask;
+    this.updateJointMatrix(mask, 1);
+    this.jointWindowHead = (this.jointWindowHead + 1) % HISTORY_SIZE;
+  }
+
+  private updateJointMatrix(mask: number, amount: number): void {
+    for (let digit = 0; digit < DIGIT_COUNT; digit++) {
+      if (!(mask & (1 << digit))) continue;
+      const offset = digit * DIGIT_COUNT;
+      for (let other = 0; other < DIGIT_COUNT; other++) {
+        if (mask & (1 << other)) {
+          this.jointCooccurrence[offset + other] += amount;
+        }
+      }
+    }
+  }
+
+  private optimizeBasket(
+    probabilities: Float64Array,
+    output: Uint8Array
+  ): void {
+    output.fill(0);
+    this.basketSelected.fill(0);
+    const windowScale = this.jointWindowCount || 1;
     for (let rank = 0; rank < 7; rank++) {
       let bestDigit = -1;
+      let bestScore = -Infinity;
       for (let digit = 0; digit < DIGIT_COUNT; digit++) {
-        if (this.hotPredictionMask[digit]) continue;
+        if (this.basketSelected[digit]) continue;
+        let overlap = 0;
+        for (let selected = 0; selected < DIGIT_COUNT; selected++) {
+          if (this.basketSelected[selected]) {
+            overlap +=
+              this.jointCooccurrence[digit * DIGIT_COUNT + selected];
+          }
+        }
+        const coverageGain =
+          this.jointCooccurrence[digit * DIGIT_COUNT + digit] - overlap;
+        const score =
+          probabilities[digit] +
+          (0.25 * coverageGain) / windowScale;
         if (
           bestDigit < 0 ||
-          this.expertOutput[digit] > this.expertOutput[bestDigit] ||
-          (this.expertOutput[digit] === this.expertOutput[bestDigit] &&
+          score > bestScore ||
+          (score === bestScore &&
             (this.rollingCounts[digit] > this.rollingCounts[bestDigit] ||
               (this.rollingCounts[digit] === this.rollingCounts[bestDigit] &&
                 digit < bestDigit)))
         ) {
           bestDigit = digit;
+          bestScore = score;
         }
       }
-      if (bestDigit >= 0) this.hotPredictionMask[bestDigit] = 1;
+      if (bestDigit >= 0) {
+        this.basketSelected[bestDigit] = 1;
+        output[bestDigit] = 1;
+      }
     }
   }
 
-  private updateExpertWeights(actualDigit: number): void {
-    let ensembleScore = 0;
-    for (let expert = 0; expert < EXPERT_COUNT; expert++) {
-      const offset = expert * DIGIT_COUNT;
-      const stableWeight = this.stableExpertWeights[expert];
-      ensembleScore +=
-        0.5 *
-        (this.fastExpertWeights[expert] + stableWeight) *
-        this.expertPredictions[offset + actualDigit];
+  private updateMetaWeights(actualDigit: number): void {
+    const residuals = this.basketScratch;
+    let meanGradient = 0;
+    for (let digit = 0; digit < DIGIT_COUNT; digit++) {
+      residuals[digit] =
+        this.expertOutput[digit] - (digit === actualDigit ? 1 : 0);
     }
 
-    let fastTotal = 0;
-    let stableTotal = 0;
     for (let expert = 0; expert < EXPERT_COUNT; expert++) {
-      const probability = this.expertPredictions[
-        expert * DIGIT_COUNT + actualDigit
-      ];
-      const reward = probability - ensembleScore;
-      this.fastExpertWeights[expert] *= Math.exp(
-        FAST_LEARNING_RATE * reward
-      );
-      this.stableExpertWeights[expert] *= Math.exp(
-        STABLE_LEARNING_RATE * reward
-      );
-      fastTotal += this.fastExpertWeights[expert];
-      stableTotal += this.stableExpertWeights[expert];
-    }
-    if (fastTotal > 0 && stableTotal > 0) {
-      for (let expert = 0; expert < EXPERT_COUNT; expert++) {
-        this.fastExpertWeights[expert] /= fastTotal;
-        this.stableExpertWeights[expert] /= stableTotal;
+      const offset = expert * DIGIT_COUNT;
+      let projection = 0;
+      for (let digit = 0; digit < DIGIT_COUNT; digit++) {
+        projection +=
+          residuals[digit] *
+          (this.expertPredictions[offset + digit] -
+            this.expertOutput[digit]);
       }
+      this.metaGradientScratch[expert] = projection;
+      meanGradient += this.expertWeights[expert] * projection;
+    }
+
+    for (let expert = 0; expert < EXPERT_COUNT; expert++) {
+      const gradient =
+        2 *
+        this.expertWeights[expert] *
+        (this.metaGradientScratch[expert] - meanGradient) +
+        META_L2_REGULARIZATION * this.expertLogits[expert];
+      this.expertLogits[expert] = Math.max(
+        -12,
+        Math.min(
+          12,
+          this.expertLogits[expert] - META_LEARNING_RATE * gradient
+        )
+      );
+    }
+    for (let digit = 0; digit < DIGIT_COUNT; digit++) {
+      this.brierResiduals[digit] =
+        0.95 * this.brierResiduals[digit] + 0.05 * residuals[digit];
+    }
+    this.refreshExpertWeights();
+  }
+
+  private refreshExpertWeights(): void {
+    let maximum = -Infinity;
+    for (let expert = 0; expert < EXPERT_COUNT; expert++) {
+      maximum = Math.max(maximum, this.expertLogits[expert]);
+    }
+    let total = 0;
+    for (let expert = 0; expert < EXPERT_COUNT; expert++) {
+      const weight = Math.exp(this.expertLogits[expert] - maximum);
+      this.expertWeights[expert] = weight;
+      total += weight;
+    }
+    for (let expert = 0; expert < EXPERT_COUNT; expert++) {
+      this.expertWeights[expert] /= total;
     }
   }
 
@@ -591,6 +755,10 @@ export class HotDigitTracker {
     normalize(this.expertScratch, this.expertScratch);
     this.copyExpert(13);
 
+    this.buildTwoStepProjection();
+    this.buildPriceDeltaPrediction();
+    this.buildJointBasketPrediction();
+    this.buildBrierCalibrationPrediction();
     this.combineExperts();
   }
 
@@ -686,6 +854,142 @@ export class HotDigitTracker {
     }
     normalize(this.expertScratch, this.expertScratch);
     this.copyExpert(10);
+  }
+
+  private buildTwoStepProjection(): void {
+    let transitionTotal = 0;
+    for (let digit = 0; digit < DIGIT_COUNT; digit++) {
+      this.expertScratch[digit] =
+        this.expertPredictions[6 * DIGIT_COUNT + digit];
+      transitionTotal += this.transitions1[
+        Math.max(0, this.previous) * DIGIT_COUNT + digit
+      ];
+    }
+
+    for (let from = 0; from < DIGIT_COUNT; from++) {
+      const offset = from * DIGIT_COUNT;
+      let rowTotal = 0;
+      for (let to = 0; to < DIGIT_COUNT; to++) {
+        rowTotal += this.transitions1[offset + to];
+      }
+      const denominator = rowTotal + DIRICHLET_STRENGTH;
+      for (let to = 0; to < DIGIT_COUNT; to++) {
+        this.transitionProbabilities[offset + to] =
+          (this.transitions1[offset + to] +
+            DIRICHLET_STRENGTH * this.expertScratch[to]) /
+          denominator;
+      }
+    }
+
+    if (this.previous >= 0 && transitionTotal > 0) {
+      const offset = this.previous * DIGIT_COUNT;
+      const denominator = transitionTotal + DIRICHLET_STRENGTH;
+      for (let digit = 0; digit < DIGIT_COUNT; digit++) {
+        this.expertScratch[digit] =
+          (this.transitions1[offset + digit] +
+            DIRICHLET_STRENGTH *
+              this.expertPredictions[6 * DIGIT_COUNT + digit]) /
+          denominator;
+      }
+    } else {
+      for (let digit = 0; digit < DIGIT_COUNT; digit++) {
+        this.expertScratch[digit] =
+          this.expertPredictions[6 * DIGIT_COUNT + digit];
+      }
+    }
+
+    for (let to = 0; to < DIGIT_COUNT; to++) {
+      let probability = 0;
+      for (let from = 0; from < DIGIT_COUNT; from++) {
+        probability +=
+          this.expertScratch[from] *
+          this.transitionProbabilities[from * DIGIT_COUNT + to];
+      }
+      this.lookaheadScratch[to] = probability;
+    }
+    for (let digit = 0; digit < DIGIT_COUNT; digit++) {
+      this.expertScratch[digit] =
+        0.75 * this.expertScratch[digit] +
+        0.25 * this.lookaheadScratch[digit];
+    }
+    normalize(this.expertScratch, this.expertScratch);
+    this.copyExpert(14);
+  }
+
+  private buildPriceDeltaPrediction(): void {
+    let stateTotal = 0;
+    for (let direction = 0; direction < 3; direction++) {
+      const offset =
+        (Math.max(0, this.previous) * 3 + direction) * DIGIT_COUNT;
+      for (let digit = 0; digit < DIGIT_COUNT; digit++) {
+        stateTotal += this.priceDeltaTransitions[offset + digit];
+      }
+    }
+
+    if (this.previous < 0 || stateTotal === 0) {
+      for (let digit = 0; digit < DIGIT_COUNT; digit++) {
+        this.expertScratch[digit] =
+          this.expertPredictions[5 * DIGIT_COUNT + digit];
+      }
+    } else {
+      this.expertScratch.fill(0);
+      for (let direction = 0; direction < 3; direction++) {
+        const offset =
+          (this.previous * 3 + direction) * DIGIT_COUNT;
+        let directionTotal = 0;
+        for (let digit = 0; digit < DIGIT_COUNT; digit++) {
+          directionTotal += this.priceDeltaTransitions[offset + digit];
+        }
+        const directionWeight = (directionTotal + 1) / (stateTotal + 3);
+        const denominator = directionTotal + DIRICHLET_STRENGTH;
+        for (let digit = 0; digit < DIGIT_COUNT; digit++) {
+          const prior =
+            this.expertPredictions[5 * DIGIT_COUNT + digit];
+          this.expertScratch[digit] +=
+            directionWeight *
+            ((this.priceDeltaTransitions[offset + digit] +
+              DIRICHLET_STRENGTH * prior) /
+              denominator);
+        }
+      }
+    }
+    normalize(this.expertScratch, this.expertScratch);
+    this.copyExpert(15);
+  }
+
+  private buildJointBasketPrediction(): void {
+    let priorWeightTotal = 0;
+    for (let expert = 0; expert < 16; expert++) {
+      priorWeightTotal += this.expertWeights[expert];
+    }
+    for (let digit = 0; digit < DIGIT_COUNT; digit++) {
+      let prior = 0;
+      for (let expert = 0; expert < 16; expert++) {
+        prior +=
+          this.expertWeights[expert] *
+          this.expertPredictions[expert * DIGIT_COUNT + digit];
+      }
+      this.basketScratch[digit] = prior / (priorWeightTotal || 1);
+    }
+    this.optimizeBasket(this.basketScratch, this.basketSelected);
+    for (let digit = 0; digit < DIGIT_COUNT; digit++) {
+      this.expertScratch[digit] = this.basketSelected[digit]
+        ? this.basketScratch[digit] + 0.1
+        : this.basketScratch[digit] * 0.1;
+    }
+    normalize(this.expertScratch, this.expertScratch);
+    this.copyExpert(16);
+  }
+
+  private buildBrierCalibrationPrediction(): void {
+    for (let digit = 0; digit < DIGIT_COUNT; digit++) {
+      this.expertScratch[digit] = Math.max(
+        0.0001,
+        this.expertOutput[digit] - 0.2 * this.brierResiduals[digit]
+      );
+    }
+    normalize(this.expertScratch, this.expertScratch);
+    this.copyExpert(17);
   }
 
   private buildMarkovPrediction(): void {
@@ -784,11 +1088,8 @@ export class HotDigitTracker {
     for (let digit = 0; digit < DIGIT_COUNT; digit++) {
       let weighted = 0;
       for (let expert = 0; expert < EXPERT_COUNT; expert++) {
-        const weight =
-          0.5 *
-          (this.fastExpertWeights[expert] + this.stableExpertWeights[expert]);
         weighted +=
-          weight *
+          this.expertWeights[expert] *
           this.expertPredictions[expert * DIGIT_COUNT + digit];
       }
       this.expertOutput[digit] = weighted;
@@ -803,27 +1104,26 @@ export class HotDigitTracker {
       if (!stored) return;
       const values: unknown = JSON.parse(stored);
       if (!values || typeof values !== 'object') return;
-      const saved = values as { fast?: unknown; stable?: unknown };
-      this.restoreWeights(saved.fast, this.fastExpertWeights);
-      this.restoreWeights(saved.stable, this.stableExpertWeights);
+      const saved = values as { logits?: unknown };
+      this.restoreLogits(saved.logits);
+      this.refreshExpertWeights();
     } catch (error) {
       console.warn('[HotDigitTracker] could not restore expert weights', error);
     }
   }
 
-  private restoreWeights(values: unknown, target: Float64Array): void {
+  private restoreLogits(values: unknown): void {
     if (!Array.isArray(values) || values.length !== EXPERT_COUNT) return;
-    let total = 0;
+    const logits = new Array<number>(EXPERT_COUNT);
     for (let i = 0; i < EXPERT_COUNT; i++) {
-      const weight = values[i];
-      if (typeof weight !== 'number' || !Number.isFinite(weight) || weight < 0) {
+      const logit = values[i];
+      if (typeof logit !== 'number' || !Number.isFinite(logit)) {
         return;
       }
-      total += weight;
+      logits[i] = logit;
     }
-    if (total <= 0) return;
     for (let i = 0; i < EXPERT_COUNT; i++) {
-      target[i] = values[i] / total;
+      this.expertLogits[i] = Math.max(-12, Math.min(12, logits[i]));
     }
   }
 
@@ -833,8 +1133,7 @@ export class HotDigitTracker {
       localStorage.setItem(
         this.storageKey,
         JSON.stringify({
-          fast: Array.from(this.fastExpertWeights),
-          stable: Array.from(this.stableExpertWeights),
+          logits: Array.from(this.expertLogits),
         })
       );
     } catch (error) {
