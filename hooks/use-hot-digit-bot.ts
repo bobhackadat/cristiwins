@@ -109,10 +109,6 @@ export function useHotDigitBot({
   const queuedTicksRef = useRef<Array<{ quote: number; epoch: number }>>([]);
   const historyBoundaryRef = useRef({ epoch: 0, quote: Number.NaN, skipped: false });
   const lastRoundStartRef = useRef(0);
-  const entryTicksAfterCooldownRef = useRef(0);
-  const coldStreakShieldRef = useRef(false);
-  const coldShieldWaitTicksRef = useRef(0);
-  const coldShieldReadyRef = useRef(false);
   const stakeRef = useRef(totalStake);
   const takeProfitRef = useRef(takeProfit);
   const stopLossRef = useRef(stopLoss);
@@ -182,7 +178,6 @@ export function useHotDigitBot({
       setStatusMessage(`Warming up (${snapshotRef.current.totalTicks}/5 ticks)...`);
     }
     lastRoundStartRef.current = 0;
-    entryTicksAfterCooldownRef.current = 0;
     runningRef.current = true;
     setRunning(true);
     contractStreamReadyRef.current = false;
@@ -213,9 +208,7 @@ export function useHotDigitBot({
         contractStreamReadyRef.current = true;
         if (historyReadyRef.current || snapshotRef.current.totalTicks >= 5) {
           setStatusMessage(
-            coldStreakShieldRef.current
-              ? `Post-loss shield: waiting for HOT 7 hit + ColdMax <= 8.5% (${coldShieldWaitTicksRef.current}/5t)...`
-              : 'Scanning entry edge...'
+            `Waiting for #1 Hot Digit [${snapshotRef.current.hotDigits[0]}] to appear...`
           );
         }
       })
@@ -245,11 +238,6 @@ export function useHotDigitBot({
 
     const actualTotalCost = roundStake(basket.totalCost);
     const netProfit = roundStake(basket.totalPayout - actualTotalCost);
-    if (netProfit <= 0) {
-      coldStreakShieldRef.current = true;
-      coldShieldWaitTicksRef.current = 0;
-      coldShieldReadyRef.current = false;
-    }
     setStatusMessage(`Settled: ${netProfit > 0 ? '+' : ''}$${netProfit.toFixed(2)}`);
     setStats((current) => ({
       totalTrades: current.totalTrades + 1,
@@ -460,22 +448,10 @@ export function useHotDigitBot({
     }
 
     const incomingDigit = digitFromPrice(tick.quote, pipSizeRef.current);
-    const predictedHot7Hit = snapshotRef.current.hotDigits.includes(incomingDigit);
     trackerRef.current?.ingestPriceTick(tick.quote, pipSizeRef.current);
     publishSnapshotRef.current();
 
     const current = snapshotRef.current;
-    if (coldStreakShieldRef.current) {
-      coldShieldWaitTicksRef.current++;
-      if (
-        predictedHot7Hit &&
-        current.recentHot7HitsInLast2 >= 1 &&
-        current.cold3MaxProb <= 8.5
-      ) {
-        coldStreakShieldRef.current = false;
-        coldShieldReadyRef.current = true;
-      }
-    }
     if (!historyReadyRef.current && current.totalTicks >= 150) {
       historyReadyRef.current = true;
       setHistoryReady(true);
@@ -489,43 +465,14 @@ export function useHotDigitBot({
         !basketRef.current &&
         Date.now() - lastRoundStartRef.current >= ROUND_COOLDOWN_MS
       ) {
-        const ticksAfterCooldown = entryTicksAfterCooldownRef.current + 1;
-        entryTicksAfterCooldownRef.current = ticksAfterCooldown;
-        const edge = `${current.calibratedEdge >= 0 ? '+' : ''}${current.calibratedEdge.toFixed(1)}%`;
-        const coldMax = `${current.cold3MaxProb.toFixed(1)}%`;
-        const shadowRate = `${current.shadowHot7HitRate20.toFixed(0)}%`;
-        const entryMetrics =
-          `Edge ${edge} | ColdMax ${coldMax} | Shadow ${shadowRate}`;
-        const entryMessage = `Entry Gate: ${entryMetrics} -> Striking...`;
-        const primaryStrike =
-          current.calibratedHot7Prob >= 72.2 &&
-          current.cold3MaxProb <= 8.2 &&
-          current.recentHot7HitsInLast2 >= 1 &&
-          current.shadowHot7HitRate20 >= 68;
-        const adaptiveRelease =
-          ticksAfterCooldown >= 5 &&
-          current.calibratedHot7Prob >= 71.0 &&
-          current.cold3MaxProb <= 8.8;
-        if (coldStreakShieldRef.current) {
-          const waitTicks = coldShieldWaitTicksRef.current;
-          const waitProgress = `${Math.min(waitTicks, 5)}/5t${waitTicks > 5 ? '+' : ''}`;
-          setStatusMessage(
-            `Post-loss shield: waiting for live HOT 7 hit + ColdMax <= 8.5% (${waitProgress}) | ${entryMetrics}`
+        const leaderDigit = current.hotDigits[0];
+        if (incomingDigit === leaderDigit) {
+          executeBasketRef.current(
+            current.hotDigits,
+            `#1 Hot Digit [${incomingDigit}] appeared! Buying HOT 7...`
           );
-        } else if (coldShieldReadyRef.current) {
-          coldShieldReadyRef.current = false;
-          entryTicksAfterCooldownRef.current = 0;
-          executeBasketRef.current(current.hotDigits, entryMessage);
-        } else if (primaryStrike) {
-          entryTicksAfterCooldownRef.current = 0;
-          executeBasketRef.current(current.hotDigits, entryMessage);
-        } else if (adaptiveRelease) {
-          entryTicksAfterCooldownRef.current = 0;
-          executeBasketRef.current(current.hotDigits, entryMessage);
         } else {
-          setStatusMessage(
-            `Scanning entry edge (${edge} / ColdMax ${coldMax}) | Shadow ${shadowRate} (${ticksAfterCooldown}/5t to adaptive release)...`
-          );
+          setStatusMessage(`Waiting for #1 Hot Digit [${leaderDigit}] to appear...`);
         }
       }
     }
