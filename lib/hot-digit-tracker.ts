@@ -1,5 +1,7 @@
 const DIGIT_COUNT = 10;
 const HISTORY_SIZE = 150;
+const CURRENT_SHORT_WINDOW = 15;
+const CURRENT_MEDIUM_WINDOW = 35;
 const SHORT_WINDOW = 25;
 const MEDIUM_WINDOW = 50;
 const MAX_GAP = 30;
@@ -68,14 +70,19 @@ export class HotDigitTracker {
   private waveTotal = 0;
   private structuralTotal = 0;
   private readonly rollingCounts = new Uint16Array(DIGIT_COUNT);
+  private readonly rolling15 = new Uint8Array(DIGIT_COUNT);
+  private readonly rolling35 = new Uint8Array(DIGIT_COUNT);
   private readonly rolling25 = new Uint8Array(DIGIT_COUNT);
   private readonly rolling50 = new Uint8Array(DIGIT_COUNT);
   private readonly ring = new Uint8Array(HISTORY_SIZE);
+  private readonly ring15 = new Uint8Array(CURRENT_SHORT_WINDOW);
+  private readonly ring35 = new Uint8Array(CURRENT_MEDIUM_WINDOW);
   private readonly ring25 = new Uint8Array(SHORT_WINDOW);
   private readonly ring50 = new Uint8Array(MEDIUM_WINDOW);
   private readonly hotPredictionMask = new Uint8Array(DIGIT_COUNT);
   private readonly shadowHitRing = new Uint8Array(20);
   private readonly gaps = new Uint8Array(DIGIT_COUNT);
+  private readonly lastSeenGap = new Float64Array(DIGIT_COUNT);
   private readonly hazardTrials = new Float64Array(MAX_GAP + 1);
   private readonly hazardHits = new Float64Array(MAX_GAP + 1);
   private readonly latentRate = new Float64Array(DIGIT_COUNT);
@@ -122,6 +129,10 @@ export class HotDigitTracker {
   private historyDepth = 0;
   private ringSize = 0;
   private ringHead = 0;
+  private ring15Size = 0;
+  private ring15Head = 0;
+  private ring35Size = 0;
+  private ring35Head = 0;
   private ring25Size = 0;
   private ring25Head = 0;
   private ring50Size = 0;
@@ -249,6 +260,24 @@ export class HotDigitTracker {
     this.rollingCounts[digit]++;
     this.recordJointWindow();
 
+    if (this.ring15Size === CURRENT_SHORT_WINDOW) {
+      this.rolling15[this.ring15[this.ring15Head]]--;
+    } else {
+      this.ring15Size++;
+    }
+    this.ring15[this.ring15Head] = digit;
+    this.ring15Head = (this.ring15Head + 1) % CURRENT_SHORT_WINDOW;
+    this.rolling15[digit]++;
+
+    if (this.ring35Size === CURRENT_MEDIUM_WINDOW) {
+      this.rolling35[this.ring35[this.ring35Head]]--;
+    } else {
+      this.ring35Size++;
+    }
+    this.ring35[this.ring35Head] = digit;
+    this.ring35Head = (this.ring35Head + 1) % CURRENT_MEDIUM_WINDOW;
+    this.rolling35[digit]++;
+
     if (this.ring25Size === SHORT_WINDOW) {
       this.rolling25[this.ring25[this.ring25Head]]--;
     } else {
@@ -266,6 +295,9 @@ export class HotDigitTracker {
     this.ring50[this.ring50Head] = digit;
     this.ring50Head = (this.ring50Head + 1) % MEDIUM_WINDOW;
     this.rolling50[digit]++;
+
+    for (let i = 0; i < DIGIT_COUNT; i++) this.lastSeenGap[i]++;
+    this.lastSeenGap[digit] = 0;
 
     this.ultraTotal = this.ultraTotal * DECAY_ULTRA + 1;
     this.fastTotal = this.fastTotal * DECAY_FAST + 1;
@@ -385,12 +417,30 @@ export class HotDigitTracker {
       });
     }
 
-    rankedDigits.sort((a, b) => b.mastery - a.mastery || b.frequency - a.frequency);
+    rankedDigits.sort(
+      (a, b) => b.mastery - a.mastery || b.frequency - a.frequency
+    );
+    const hotDigitRanking = rankedDigits
+      .map(({ digit }) => {
+        const currentScore =
+          0.45 * (this.rolling15[digit] / CURRENT_SHORT_WINDOW) +
+          0.35 * (this.rolling35[digit] / CURRENT_MEDIUM_WINDOW) +
+          0.1 * this.expertPredictions[digit] +
+          0.1 * this.expertOutput[digit] -
+          (this.rolling15[digit] === 0 ? 0.25 : 0);
+        return { digit, currentScore };
+      })
+      .sort(
+        (a, b) =>
+          b.currentScore - a.currentScore ||
+          this.lastSeenGap[a.digit] - this.lastSeenGap[b.digit] ||
+          a.digit - b.digit
+      );
     const hotDigits = new Array<number>(7);
     let selectedCount = 0;
     let calibratedHot7Prob = 0;
     let cold3MaxProb = 0;
-    for (const ranked of rankedDigits) {
+    for (const ranked of hotDigitRanking) {
       if (!this.hotPredictionMask[ranked.digit]) continue;
       hotDigits[selectedCount] = ranked.digit;
       topSevenCount += this.rollingCounts[ranked.digit];
@@ -477,14 +527,19 @@ export class HotDigitTracker {
     this.waveTotal = 0;
     this.structuralTotal = 0;
     this.rollingCounts.fill(0);
+    this.rolling15.fill(0);
+    this.rolling35.fill(0);
     this.rolling25.fill(0);
     this.rolling50.fill(0);
     this.ring.fill(0);
+    this.ring15.fill(0);
+    this.ring35.fill(0);
     this.ring25.fill(0);
     this.ring50.fill(0);
     this.hotPredictionMask.fill(0);
     this.shadowHitRing.fill(0);
     this.gaps.fill(0);
+    this.lastSeenGap.fill(0);
     this.hazardTrials.fill(0);
     this.hazardHits.fill(0);
     this.latentRate.fill(1 / DIGIT_COUNT);
@@ -521,6 +576,10 @@ export class HotDigitTracker {
     this.historyDepth = 0;
     this.ringSize = 0;
     this.ringHead = 0;
+    this.ring15Size = 0;
+    this.ring15Head = 0;
+    this.ring35Size = 0;
+    this.ring35Head = 0;
     this.ring25Size = 0;
     this.ring25Head = 0;
     this.ring50Size = 0;
