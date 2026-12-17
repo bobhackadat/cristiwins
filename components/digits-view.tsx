@@ -37,6 +37,7 @@ import type { ContractMode, TradeType, DigitStats } from '../lib/types';
 import { ALL_CONTROL_KEYS } from '../lib/app-config';
 import type { ControlKey, DigitsAppConfig } from '../lib/app-config';
 import type { HotDigitBotState } from '@/hooks/use-hot-digit-bot';
+import type { OverZeroBotState } from '@/hooks/use-over-zero-bot';
 
 /**
  * Desktop no-code column split. Digits has no chart, so the market-data blocks
@@ -110,6 +111,7 @@ export interface DigitsViewProps {
   buyError: string | null;
   clearBuyResult: () => void;
   hotDigitBot: HotDigitBotState;
+  overZeroBot: OverZeroBotState;
   // Branding (used by preview route; no-op in the real app)
   logoSrc?: string;
   appName?: string;
@@ -170,6 +172,7 @@ export function DigitsView({
   buyError,
   clearBuyResult,
   hotDigitBot,
+  overZeroBot,
   logoSrc,
   appName,
   showAppName,
@@ -183,10 +186,12 @@ export function DigitsView({
   const isMobile = useIsMobile();
   const showHotDigitBot =
     !editMode && tradeType === 'matches-differs' && contractMode === 'DIGITMATCH';
+  const showOverZeroBot =
+    !editMode && tradeType === 'over-under' && contractMode === 'DIGITOVER';
   // Pinning is a mobile affordance: on desktop the controls card grows to fit,
   // so the Buy button is never scroll-clipped and a viewport-wide bar under a
   // 400px column would look detached.
-  const pinBuy = !!appConfig?.buy?.pinned && isMobile && !showHotDigitBot;
+  const pinBuy = !!appConfig?.buy?.pinned && isMobile && !showHotDigitBot && !showOverZeroBot;
   // With Buy unpinned the footer still has to sit at the end of the mobile
   // column — and a `fixed` footer makes that column reserve clearance for it.
   // That reservation was a guess (`pb-28`, 112px) for a footer that measures
@@ -212,8 +217,16 @@ export function DigitsView({
   }, [currentTick, hotDigitBot.ingestTick]);
 
   useEffect(() => {
+    overZeroBot.ingestTick(currentTick);
+  }, [currentTick, overZeroBot.ingestTick]);
+
+  useEffect(() => {
     if (!showHotDigitBot && hotDigitBot.running) hotDigitBot.stop();
   }, [showHotDigitBot, hotDigitBot.running, hotDigitBot.stop]);
+
+  useEffect(() => {
+    if (!showOverZeroBot && overZeroBot.running) overZeroBot.stop();
+  }, [showOverZeroBot, overZeroBot.running, overZeroBot.stop]);
 
   // Logged-out Buy opens the login/sign-up prompt instead of sending a buy that
   // would fail with a "Purchase Failed" toast. One gate covers every Buy
@@ -340,7 +353,15 @@ export function DigitsView({
         isBuying={isBuying}
         isConnected={isConnected}
         isAuthenticated={authState === 'authenticated'}
-        hotDigitPanel={showHotDigitBot ? atmPanel : undefined}
+        hotDigitPanel={
+          showHotDigitBot ? atmPanel : showOverZeroBot ? overZeroPanel : undefined
+        }
+        overZeroSnapshot={
+          showOverZeroBot &&
+          (overZeroBot.historyReady || overZeroBot.snapshot.totalTicks > 0)
+            ? overZeroBot.snapshot
+            : undefined
+        }
         editMode={editMode}
         onSelect={onSelect}
         selectedKey={selectedKey}
@@ -516,6 +537,166 @@ export function DigitsView({
     </div>
   );
 
+  const handleOverZeroAtmToggle = () => {
+    if (overZeroBot.running) {
+      overZeroBot.stop();
+      return;
+    }
+    if (authState === 'authenticating') return;
+    if (authState !== 'authenticated') {
+      setShowLoginPrompt(true);
+      return;
+    }
+    overZeroBot.start();
+  };
+
+  const overZeroPanel = (
+    <div className="space-y-3">
+      <ToggleGroup
+        type="single"
+        value={contractMode}
+        onValueChange={(value) => {
+          if (value === 'DIGITOVER' || value === 'DIGITUNDER') setContractMode(value);
+        }}
+        className="w-full gap-0 rounded-full bg-muted p-1"
+      >
+        <ToggleGroupItem
+          value="DIGITOVER"
+          className="flex-1 rounded-full text-sm font-medium text-muted-foreground data-[state=on]:bg-background data-[state=on]:text-primary data-[state=on]:font-bold data-[state=on]:shadow-sm"
+        >
+          <Localize i18n_default_text="Over" />
+        </ToggleGroupItem>
+        <ToggleGroupItem
+          value="DIGITUNDER"
+          className="flex-1 rounded-full text-sm font-medium text-muted-foreground data-[state=on]:bg-background data-[state=on]:text-primary data-[state=on]:font-bold data-[state=on]:shadow-sm"
+        >
+          <Localize i18n_default_text="Under" />
+        </ToggleGroupItem>
+      </ToggleGroup>
+
+      <div className="grid grid-cols-3 gap-2">
+        <div className="space-y-1">
+          <Label htmlFor="over-zero-stake" className="text-[11px] text-muted-foreground">
+            <Localize i18n_default_text="Stake" />
+          </Label>
+          <Input
+            id="over-zero-stake"
+            type="number"
+            min={overZeroBot.minimumStake}
+            step="0.01"
+            value={overZeroBot.stake}
+            onChange={(event) => overZeroBot.setStake(event.target.value)}
+            onKeyDown={(event) => {
+              if (['e', 'E', '+', '-'].includes(event.key)) event.preventDefault();
+            }}
+            labelRight="USD"
+            className="px-2 text-sm"
+          />
+        </div>
+        <div className="space-y-1">
+          <Label htmlFor="over-zero-take-profit" className="text-[11px] text-muted-foreground">
+            <Localize i18n_default_text="Take Profit" />
+          </Label>
+          <Input
+            id="over-zero-take-profit"
+            type="number"
+            min="0.01"
+            step="0.01"
+            value={overZeroBot.takeProfit}
+            onChange={(event) => overZeroBot.setTakeProfit(event.target.value)}
+            onKeyDown={(event) => {
+              if (['e', 'E', '+', '-'].includes(event.key)) event.preventDefault();
+            }}
+            labelRight="USD"
+            className="px-2 text-sm"
+          />
+        </div>
+        <div className="space-y-1">
+          <Label htmlFor="over-zero-stop-loss" className="text-[11px] text-muted-foreground">
+            <Localize i18n_default_text="Stop Loss" />
+          </Label>
+          <Input
+            id="over-zero-stop-loss"
+            type="number"
+            min="0.01"
+            step="0.01"
+            value={overZeroBot.stopLoss}
+            onChange={(event) => overZeroBot.setStopLoss(event.target.value)}
+            onKeyDown={(event) => {
+              if (['e', 'E', '+', '-'].includes(event.key)) event.preventDefault();
+            }}
+            labelRight="USD"
+            className="px-2 text-sm"
+          />
+        </div>
+      </div>
+
+      <div className="flex flex-wrap items-center justify-between gap-1 rounded-lg border border-border bg-muted/30 px-3 py-2 text-xs">
+        <span className="font-medium text-foreground">
+          {formatAmount(Number(overZeroBot.stake) || 0, locale)} USD
+        </span>
+        <span className="text-muted-foreground">
+          DIGITOVER • Barrier 0 • 1 tick • #1 HOT [{overZeroBot.snapshot.topDigit}]
+        </span>
+      </div>
+
+      <p role="status" aria-live="polite" className="text-xs text-muted-foreground">
+        {overZeroBot.status}
+      </p>
+      {overZeroBot.error && (
+        <p role="alert" className="text-xs text-destructive">
+          {overZeroBot.error}
+        </p>
+      )}
+
+      <Button
+        className="h-12 w-full bg-primary text-base font-bold text-primary-foreground shadow-md shadow-primary/20 hover:bg-primary/90"
+        disabled={!overZeroBot.running && !isConnected}
+        onClick={handleOverZeroAtmToggle}
+      >
+        {overZeroBot.running ? localize('Stop ATM') : localize('ATM')}
+      </Button>
+
+      <section aria-label="Session performance" className="space-y-2">
+        <div className="flex items-center justify-between">
+          <h3 className="text-[10px] font-bold tracking-[0.16em] text-muted-foreground">
+            SESSION PERFORMANCE
+          </h3>
+          <Button
+            variant="outline"
+            size="sm"
+            className="h-7 px-2 text-[10px]"
+            disabled={
+              overZeroBot.running ||
+              overZeroBot.openContracts > 0 ||
+              overZeroBot.stats.totalTrades === 0
+            }
+            onClick={overZeroBot.resetStats}
+          >
+            <Localize i18n_default_text="Reset" />
+          </Button>
+        </div>
+        <div className="grid grid-cols-4 gap-1.5">
+          {[
+            { label: localize('Total Trades'), value: String(overZeroBot.stats.totalTrades), color: 'text-foreground' },
+            { label: localize('Wins'), value: String(overZeroBot.stats.wins), color: 'text-emerald-500' },
+            { label: localize('Losses'), value: String(overZeroBot.stats.losses), color: 'text-rose-500' },
+            {
+              label: localize('Net P&L'),
+              value: `${overZeroBot.stats.netProfit > 0 ? '+' : ''}${formatAmount(overZeroBot.stats.netProfit, locale)}`,
+              color: overZeroBot.stats.netProfit >= 0 ? 'text-emerald-500' : 'text-rose-500',
+            },
+          ].map((item) => (
+            <div key={item.label} className="min-w-0 rounded-lg border border-border bg-muted/30 px-1.5 py-2 text-center">
+              <div className={`truncate text-base font-bold tabular-nums ${item.color}`}>{item.value}</div>
+              <div className="truncate text-[9px] text-muted-foreground">{item.label}</div>
+            </div>
+          ))}
+        </div>
+      </section>
+    </div>
+  );
+
   return (
     <main
       className={`flex flex-col max-lg:h-dvh max-lg:overflow-y-auto lg:overflow-visible ${
@@ -646,13 +827,19 @@ export function DigitsView({
                               ? hotDigitBot.snapshot
                               : undefined
                           }
+                          overZeroSnapshot={
+                            showOverZeroBot &&
+                            (overZeroBot.historyReady || overZeroBot.snapshot.totalTicks > 0)
+                              ? overZeroBot.snapshot
+                              : undefined
+                          }
                         />
                       </div>
                     )}
 
                     {/* Trade controls */}
                     <div className="pt-4 sm:pt-6">
-                      {showHotDigitBot ? atmPanel : (
+                      {showHotDigitBot ? atmPanel : showOverZeroBot ? overZeroPanel : (
                         <TradeControls
                           tradeType={tradeType}
                           contractMode={contractMode}
@@ -723,6 +910,12 @@ export function DigitsView({
                           ? hotDigitBot.snapshot
                           : undefined
                       }
+                      overZeroSnapshot={
+                        showOverZeroBot &&
+                        (overZeroBot.historyReady || overZeroBot.snapshot.totalTicks > 0)
+                          ? overZeroBot.snapshot
+                          : undefined
+                      }
                     />
                   )}
                 </CardContent>
@@ -737,7 +930,7 @@ export function DigitsView({
                     options={digitTradeTypeOptions}
                     onValueChange={setTradeType}
                   />
-                  {showHotDigitBot ? atmPanel : (
+                  {showHotDigitBot ? atmPanel : showOverZeroBot ? overZeroPanel : (
                     <TradeControls
                       tradeType={tradeType}
                       contractMode={contractMode}

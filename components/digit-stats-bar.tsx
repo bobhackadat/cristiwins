@@ -7,12 +7,14 @@ import { formatPercent } from '@/lib/locale-format';
 import { useAppTranslations } from '@/components/custom/i18n-provider';
 import type { DigitStats } from '../lib/types';
 import type { HotDigitSnapshot } from '@/lib/hot-digit-tracker';
+import type { OverZeroSnapshot } from '@/lib/over-zero-tracker';
 
 interface DigitStatsBarProps {
   digitStats: DigitStats;
   selectedDigit: number;
   onDigitSelect: (digit: number) => void;
   hotDigitSnapshot?: HotDigitSnapshot;
+  overZeroSnapshot?: OverZeroSnapshot;
 }
 
 export function DigitStatsBar({
@@ -20,10 +22,12 @@ export function DigitStatsBar({
   selectedDigit,
   onDigitSelect,
   hotDigitSnapshot,
+  overZeroSnapshot,
 }: DigitStatsBarProps) {
   const { locale } = useAppTranslations();
-  const maxPct = Math.max(...digitStats.percentages);
-  const minPct = Math.min(...digitStats.percentages);
+  const displayPercentages = overZeroSnapshot?.percentages ?? digitStats.percentages;
+  const maxPct = Math.max(...displayPercentages);
+  const minPct = Math.min(...displayPercentages);
   const hotDigits = new Set(hotDigitSnapshot?.hotDigits ?? []);
 
   return (
@@ -42,8 +46,13 @@ export function DigitStatsBar({
         {digitStats.percentages.map((pct, digit) => {
           const isSelected = digit === selectedDigit;
           const isHot = hotDigits.has(digit);
-          const isHighest = digitStats.totalTicks > 0 && pct === maxPct;
-          const isLowest = digitStats.totalTicks > 0 && pct === minPct;
+          const displayPct = displayPercentages[digit];
+          const isPresentTop =
+            !!overZeroSnapshot?.totalTicks && digit === overZeroSnapshot.topDigit;
+          const isHighest =
+            !overZeroSnapshot && digitStats.totalTicks > 0 && displayPct === maxPct;
+          const isLowest =
+            !overZeroSnapshot && digitStats.totalTicks > 0 && displayPct === minPct;
           const digitMastery = hotDigitSnapshot?.rankedDigits.find(
             (item) => item.digit === digit
           );
@@ -60,6 +69,7 @@ export function DigitStatsBar({
                   !isSelected && 'bg-muted/50 border-muted-foreground/20',
                   isHot && !isSelected && 'border-primary/70 bg-primary/10 text-primary',
                   isHot && 'ring-1 ring-emerald-500/60',
+                  isPresentTop && !isSelected && 'border-primary bg-primary/10 text-primary ring-2 ring-primary/60',
                 )}
               >
                 {digit}
@@ -75,12 +85,13 @@ export function DigitStatsBar({
                 <span
                   className={cn(
                     'text-xs font-mono',
+                    isPresentTop && 'text-primary font-bold',
                     isHighest && 'text-green-500 font-semibold',
                     isLowest && 'text-red-500 font-semibold',
-                    !isHighest && !isLowest && 'text-muted-foreground'
+                    !isPresentTop && !isHighest && !isLowest && 'text-muted-foreground'
                   )}
                 >
-                  {formatPercent(pct, 1, locale)}
+                  {formatPercent(overZeroSnapshot ? displayPct : pct, 1, locale)}
                 </span>
               )}
             </div>

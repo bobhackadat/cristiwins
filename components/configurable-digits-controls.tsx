@@ -49,6 +49,7 @@ import type { ActiveSymbol, Tick, ProposalInfo, DurationLimits } from '@deriv/co
 import { CurrentTickDisplay } from './current-tick-display';
 import { DigitStatsBar } from './digit-stats-bar';
 import type { ContractMode, TradeType, DigitStats } from '../lib/types';
+import type { OverZeroSnapshot } from '../lib/over-zero-tracker';
 import type { ControlKey, DigitsAppConfig, StyleVariant } from '../lib/app-config';
 
 /** Human labels shown on each draggable block in rearrange mode. */
@@ -216,6 +217,7 @@ export interface ConfigurableDigitsControlsProps {
   isConnected: boolean;
   isAuthenticated?: boolean;
   hotDigitPanel?: React.ReactNode;
+  overZeroSnapshot?: OverZeroSnapshot;
 
   /** Edit mode — control blocks become selectable (click opens its accordion). */
   editMode?: boolean;
@@ -275,6 +277,7 @@ export function ConfigurableDigitsControls(props: ConfigurableDigitsControlsProp
     isConnected,
     isAuthenticated,
     hotDigitPanel,
+    overZeroSnapshot,
     editMode,
     onSelect,
     selectedKey,
@@ -481,6 +484,16 @@ export function ConfigurableDigitsControls(props: ConfigurableDigitsControlsProp
   // onDigitSelect / selectedDigit, and digit stats only show for non-even/odd.
   const renderDigitStats = () => {
     if (tradeType === 'even-odd') return null;
+    if (overZeroSnapshot) {
+      return (
+        <DigitStatsBar
+          digitStats={digitStats}
+          selectedDigit={selectedDigit}
+          onDigitSelect={onDigitSelect}
+          overZeroSnapshot={overZeroSnapshot}
+        />
+      );
+    }
     const maxPct = Math.max(...digitStats.percentages);
     const minPct = Math.min(...digitStats.percentages);
 

@@ -61,6 +61,7 @@ interface UseDigitsTradingReturn {
 
 export type UseDigitsTradingParams = Pick<UseBaseTradingParams, 'ws' | 'isConnected' | 'isExhausted' | 'isAuthenticated' | 'onAuthWSFailed'> & {
   disableProposalForHotDigitBot?: boolean;
+  disableProposalForOverZeroBot?: boolean;
 };
 
 export function useDigitsTrading({
@@ -70,6 +71,7 @@ export function useDigitsTrading({
   isAuthenticated,
   onAuthWSFailed,
   disableProposalForHotDigitBot = false,
+  disableProposalForOverZeroBot = false,
 }: UseDigitsTradingParams): UseDigitsTradingReturn {
   const {
     ws: tradingWs,
@@ -148,7 +150,10 @@ export function useDigitsTrading({
       !activeSymbol ||
       (disableProposalForHotDigitBot &&
         tradeType === 'matches-differs' &&
-        contractMode === 'DIGITMATCH')
+        contractMode === 'DIGITMATCH') ||
+      (disableProposalForOverZeroBot &&
+        tradeType === 'over-under' &&
+        contractMode === 'DIGITOVER')
     ) {
       return null;
     }
@@ -175,6 +180,7 @@ export function useDigitsTrading({
     selectedDigit,
     isBuying,
     disableProposalForHotDigitBot,
+    disableProposalForOverZeroBot,
     tradeType,
   ]);
 

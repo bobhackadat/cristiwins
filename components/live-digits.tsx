@@ -9,6 +9,7 @@
 
 import { useDigitsTrading } from '../hooks/use-digits-trading';
 import { useHotDigitBot } from '../hooks/use-hot-digit-bot';
+import { useOverZeroBot } from '../hooks/use-over-zero-bot';
 import { useDerivWSContext } from '@/components/custom/deriv-ws-provider';
 import { useLogoSrc } from '@/components/custom/logo-src-provider';
 import { DigitsView } from './digits-view';
@@ -48,12 +49,22 @@ export function LiveDigits({
     isAuthenticated: !!auth.wsUrl,
     onAuthWSFailed: logout,
     disableProposalForHotDigitBot: !editMode,
+    disableProposalForOverZeroBot: !editMode,
   });
   const hotDigitBot = useHotDigitBot({
     ws,
     isConnected,
     isAuthenticated: !!auth.wsUrl,
     activeSymbol: trading.activeSymbol,
+  });
+  const overZeroBot = useOverZeroBot({
+    ws,
+    isConnected,
+    isAuthenticated: !!auth.wsUrl,
+    activeSymbol:
+      trading.tradeType === 'over-under' && trading.contractMode === 'DIGITOVER'
+        ? trading.activeSymbol
+        : null,
   });
 
   return (
@@ -97,6 +108,7 @@ export function LiveDigits({
       buyError={trading.buyError}
       clearBuyResult={trading.clearBuyResult}
       hotDigitBot={hotDigitBot}
+      overZeroBot={overZeroBot}
       appConfig={appConfig}
       editMode={editMode}
       onSelect={onSelect}
