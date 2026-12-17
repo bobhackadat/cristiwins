@@ -28,6 +28,9 @@ export interface HotDigitSnapshot {
   hotDigits: number[];
   topFiveShare: number;
   topSevenShare: number;
+  calibratedHot7Prob: number;
+  cold3MaxProb: number;
+  calibratedEdge: number;
   recentHot7HitsInLast2: number;
   shadowHot7HitRate20: number;
   entryScore: number;
@@ -385,12 +388,24 @@ export class HotDigitTracker {
     rankedDigits.sort((a, b) => b.mastery - a.mastery || b.frequency - a.frequency);
     const hotDigits = new Array<number>(7);
     let selectedCount = 0;
+    let calibratedHot7Prob = 0;
+    let cold3MaxProb = 0;
     for (const ranked of rankedDigits) {
       if (!this.hotPredictionMask[ranked.digit]) continue;
       hotDigits[selectedCount] = ranked.digit;
       topSevenCount += this.rollingCounts[ranked.digit];
       if (selectedCount < 5) topFiveCount += this.rollingCounts[ranked.digit];
+      calibratedHot7Prob +=
+        this.expertPredictions[17 * DIGIT_COUNT + ranked.digit] * 100;
       selectedCount++;
+    }
+    for (let digit = 0; digit < DIGIT_COUNT; digit++) {
+      if (!this.hotPredictionMask[digit]) {
+        cold3MaxProb = Math.max(
+          cold3MaxProb,
+          this.expertPredictions[17 * DIGIT_COUNT + digit] * 100
+        );
+      }
     }
 
     return {
@@ -398,6 +413,9 @@ export class HotDigitTracker {
       hotDigits,
       topFiveShare: total ? (topFiveCount / total) * 100 : 0,
       topSevenShare: total ? (topSevenCount / total) * 100 : 0,
+      calibratedHot7Prob,
+      cold3MaxProb,
+      calibratedEdge: calibratedHot7Prob - 70,
       recentHot7HitsInLast2: this.recentHot7HitsInLast2,
       shadowHot7HitRate20: this.shadowHitSize
         ? (this.shadowHitCount / this.shadowHitSize) * 100

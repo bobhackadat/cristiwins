@@ -49,6 +49,9 @@ const emptySnapshot: HotDigitSnapshot = {
   hotDigits: [0, 1, 2, 3, 4, 5, 6],
   topFiveShare: 0,
   topSevenShare: 0,
+  calibratedHot7Prob: 0,
+  cold3MaxProb: 0,
+  calibratedEdge: 0,
   recentHot7HitsInLast2: 0,
   shadowHot7HitRate20: 0,
   entryScore: 0,
@@ -114,7 +117,7 @@ export function useHotDigitBot({
   const takeProfitRef = useRef(takeProfit);
   const stopLossRef = useRef(stopLoss);
   const snapshotRef = useRef(snapshot);
-  const executeBasketRef = useRef<(digits: number[]) => void>(() => {});
+  const executeBasketRef = useRef<(digits: number[], entryMessage?: string) => void>(() => {});
   const publishSnapshotRef = useRef<() => void>(() => {});
   const finalizeBasketRef = useRef<() => void>(() => {});
 
@@ -179,6 +182,7 @@ export function useHotDigitBot({
       setStatusMessage(`Warming up (${snapshotRef.current.totalTicks}/5 ticks)...`);
     }
     lastRoundStartRef.current = 0;
+    entryTicksAfterCooldownRef.current = 0;
     runningRef.current = true;
     setRunning(true);
     contractStreamReadyRef.current = false;
@@ -210,8 +214,8 @@ export function useHotDigitBot({
         if (historyReadyRef.current || snapshotRef.current.totalTicks >= 5) {
           setStatusMessage(
             coldStreakShieldRef.current
-              ? `Cold-streak shield: waiting for a HOT 7 hit (${coldShieldWaitTicksRef.current}/4t)...`
-              : 'Waiting for HOT 7 cluster confirmation (0/3t)...'
+              ? `Post-loss shield: waiting for HOT 7 hit + ColdMax <= 8.5% (${coldShieldWaitTicksRef.current}/5t)...`
+              : 'Scanning entry edge...'
           );
         }
       })
@@ -279,7 +283,7 @@ export function useHotDigitBot({
   finalizeBasketRef.current = finalizeBasket;
 
   const executeBasket = useCallback(
-    (digits: number[]) => {
+    (digits: number[], entryMessage?: string) => {
       if (!ws || !isConnected || !activeSymbolRef.current || basketRef.current) return;
       const stakeAmount = Number(stakeRef.current);
       if (!Number.isFinite(stakeAmount) || stakeAmount < MIN_TOTAL_STAKE) {
@@ -306,7 +310,9 @@ export function useHotDigitBot({
       lastRoundStartRef.current = Date.now();
       setError(null);
       setOpenLegs(LEG_COUNT);
-      setStatusMessage(`Buying 7 HOT digits [${digits.join(', ')}]...`);
+      setStatusMessage(
+        entryMessage ?? `Buying 7 HOT digits [${digits.join(', ')}]...`
+      );
 
       const buyLeg = async (digit: number): Promise<BuyResponse> => {
         while (true) {
@@ -462,8 +468,9 @@ export function useHotDigitBot({
     if (coldStreakShieldRef.current) {
       coldShieldWaitTicksRef.current++;
       if (
-        (predictedHot7Hit && current.recentHot7HitsInLast2 >= 1) ||
-        coldShieldWaitTicksRef.current >= 4
+        predictedHot7Hit &&
+        current.recentHot7HitsInLast2 >= 1 &&
+        current.cold3MaxProb <= 8.5
       ) {
         coldStreakShieldRef.current = false;
         coldShieldReadyRef.current = true;
@@ -484,26 +491,40 @@ export function useHotDigitBot({
       ) {
         const ticksAfterCooldown = entryTicksAfterCooldownRef.current + 1;
         entryTicksAfterCooldownRef.current = ticksAfterCooldown;
+        const edge = `${current.calibratedEdge >= 0 ? '+' : ''}${current.calibratedEdge.toFixed(1)}%`;
+        const coldMax = `${current.cold3MaxProb.toFixed(1)}%`;
+        const shadowRate = `${current.shadowHot7HitRate20.toFixed(0)}%`;
+        const entryMetrics =
+          `Edge ${edge} | ColdMax ${coldMax} | Shadow ${shadowRate}`;
+        const entryMessage = `Entry Gate: ${entryMetrics} -> Striking...`;
+        const primaryStrike =
+          current.calibratedHot7Prob >= 72.2 &&
+          current.cold3MaxProb <= 8.2 &&
+          current.recentHot7HitsInLast2 >= 1 &&
+          current.shadowHot7HitRate20 >= 68;
+        const adaptiveRelease =
+          ticksAfterCooldown >= 5 &&
+          current.calibratedHot7Prob >= 71.0 &&
+          current.cold3MaxProb <= 8.8;
         if (coldStreakShieldRef.current) {
+          const waitTicks = coldShieldWaitTicksRef.current;
+          const waitProgress = `${Math.min(waitTicks, 5)}/5t${waitTicks > 5 ? '+' : ''}`;
           setStatusMessage(
-            `Cold-streak shield: waiting for a HOT 7 hit (${Math.min(coldShieldWaitTicksRef.current, 4)}/4t)...`
+            `Post-loss shield: waiting for live HOT 7 hit + ColdMax <= 8.5% (${waitProgress}) | ${entryMetrics}`
           );
         } else if (coldShieldReadyRef.current) {
           coldShieldReadyRef.current = false;
           entryTicksAfterCooldownRef.current = 0;
-          executeBasketRef.current(current.hotDigits);
-        } else if (
-          current.recentHot7HitsInLast2 >= 1 &&
-          current.topSevenShare >= 71.2
-        ) {
+          executeBasketRef.current(current.hotDigits, entryMessage);
+        } else if (primaryStrike) {
           entryTicksAfterCooldownRef.current = 0;
-          executeBasketRef.current(current.hotDigits);
-        } else if (ticksAfterCooldown >= 4) {
+          executeBasketRef.current(current.hotDigits, entryMessage);
+        } else if (adaptiveRelease) {
           entryTicksAfterCooldownRef.current = 0;
-          executeBasketRef.current(current.hotDigits);
+          executeBasketRef.current(current.hotDigits, entryMessage);
         } else {
           setStatusMessage(
-            `Waiting for HOT 7 cluster confirmation (${ticksAfterCooldown}/3t)...`
+            `Scanning entry edge (${edge} / ColdMax ${coldMax}) | Shadow ${shadowRate} (${ticksAfterCooldown}/5t to adaptive release)...`
           );
         }
       }
